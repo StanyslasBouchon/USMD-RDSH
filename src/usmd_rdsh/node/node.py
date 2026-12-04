@@ -362,7 +362,7 @@ class Node(NcpHandlers):  # pylint: disable=too-many-instance-attributes,too-man
         loops = [self._bootstrap_loop, self._load_loop, self._distance_loop,
                  self._properties_loop, self._reconcile_loop, self._healing_loop,
                  self._health_loop, self._dependency_loop, self._maintenance_loop,
-                 self._peers_loop, self._balance_loop]
+                 self._peers_loop, self._balance_loop, self._endorsement_loop]
         self._tasks = [asyncio.create_task(loop(), name=loop.__name__) for loop in loops]
         if self.mutation:
             self._tasks.append(asyncio.create_task(self.resume_mutation(), name="resume_mutation"))
@@ -1172,15 +1172,24 @@ class Node(NcpHandlers):  # pylint: disable=too-many-instance-attributes,too-man
                                                               address=address))
             packet.verify()
             entry = self.tables.nodes.get(key)
-            if packet.node_key != key or packet.expiration < now_ms() or entry is None \
+            if packet.node_key != key or entry is None \
                     or packet.node_id != entry.record.node_id \
                     or packet.node_x25519 != entry.record.x25519 \
                     or not set(packet.roles) <= set(entry.token.roles):
-                raise CryptoError("packet for another node, expired, or wider than the token")
+                raise CryptoError("packet for another node, or wider than the token")
         except (CryptoError, WireError):
             self.tables.exclusions.exclude(key, State.EXCLUDED_INVALID_ENDORSEMENT)
             return
         except (NcpTimeout, NcpRemoteError):
+            return
+        if packet.expiration < now_ms():
+            # Genuine but out of date (EXPO-33): the node renews it with its
+            # endorser, at startup or within minutes, so the exclusion is for a
+            # while (0x4200), not for good as for a forged packet [NCP 7.4].
+            self.tables.exclusions.exclude(key, State.EXCLUDED_UNVERIFIABLE_ENDORSEMENT,
+                                           duration_ms=self.settings.exclusion_ms)
+            self.event(f"Endorsement of {packet.node_id} expired: excluded until it renews it",
+                       logging.WARNING)
             return
         endorser = packet.endorser
         if self.tables.nodes.get(endorser) is None and self.references:
@@ -1197,6 +1206,74 @@ class Node(NcpHandlers):  # pylint: disable=too-many-instance-attributes,too-man
             self.tables.exclusions.exclude(key, State.EXCLUDED_INVALID_ENDORSEMENT)
             return
         self.tables.endorsements[key] = packet
+
+    # ------------------------------------------------------------------
+    # Endorsement renewal (extension, EXPO-33)
+    # ------------------------------------------------------------------
+
+    #: How often a node looks at its packet's expiry, and the retry after a failure.
+    ENDORSEMENT_CHECK_S = 600.0
+    ENDORSEMENT_RETRY_S = 60.0
+
+    def endorsement_validity_ms(self) -> int:
+        """Validity of a new endorsement packet: USD parameter 0x000D [ARCH 9.2]."""
+        return (parameter(self.signed.usd, 0x000D) or 2_592_000) * 1000
+
+    def endorses(self, packet: EndorsementPacket) -> bool:
+        """This node signed *packet* and still endorses that node (NEL), with
+        the same keys and at least these roles; any of its packets, not only
+        the latest, since a renewal replaces the NEL entry."""
+        try:
+            packet.verify()
+        except CryptoError:
+            return False
+        return packet.endorser == self.key and any(
+            p.node_key == packet.node_key and p.node_id == packet.node_id
+            and p.node_x25519 == packet.node_x25519 and set(packet.roles) <= set(p.roles)
+            for p in self.tables.nel)
+
+    def endorsement_due(self, now: int | None = None) -> bool:
+        """Past half its validity, or expired: time to renew."""
+        if self.endorsement is None or self.endorser is None:
+            return False
+        current = now_ms() if now is None else now
+        return self.endorsement.expiration - current < self.endorsement_validity_ms() // 2
+
+    async def renew_endorsement(self) -> bool:
+        """Renew_endorsement with the endorser; True when a fresh packet is held."""
+        held = self.endorsement
+        if held is None or self.endorser is None:
+            return False
+        try:
+            answer = await self.call(self.endorser, Command.RENEW_ENDORSEMENT, held.encode())
+        except (NcpTimeout, NcpRemoteError) as exc:
+            self.event(f"Endorsement renewal failed: {exc}", logging.WARNING)
+            return False
+        try:
+            fresh = EndorsementPacket.decode(answer)
+            fresh.verify()
+        except (CryptoError, WireError):
+            self.event("Endorsement renewal: invalid packet from the endorser", logging.WARNING)
+            return False
+        if fresh.endorser != held.endorser or fresh.node_key != self.key \
+                or fresh.node_id != held.node_id or fresh.node_x25519 != held.node_x25519 \
+                or fresh.expiration <= held.expiration:
+            self.event("Endorsement renewal: packet does not match", logging.WARNING)
+            return False
+        self.endorsement = fresh
+        self._save_admission()
+        until = time.strftime("%Y-%m-%d %H:%M", time.localtime(fresh.expiration / 1000))
+        self.event(f"Endorsement renewed until {until}")
+        return True
+
+    async def _endorsement_loop(self) -> None:
+        """At startup, then every 10 minutes: renew a packet past half its validity."""
+        await asyncio.sleep(1.0)  # NCP up, NIT loaded
+        while True:
+            delay = self.ENDORSEMENT_CHECK_S
+            if self.endorsement_due() and not await self.renew_endorsement():
+                delay = self.ENDORSEMENT_RETRY_S
+            await asyncio.sleep(_jitter(delay))
 
     # ------------------------------------------------------------------
     # Retirement [ARCH 5.7, NCP 7.5]

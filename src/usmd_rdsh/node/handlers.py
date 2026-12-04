@@ -344,9 +344,9 @@ class NcpHandlers:  # pylint: disable=too-many-public-methods
         clash = self.tables.nodes.by_id(record.node_id)
         if clash is not None and clash.key != token.node_key:
             return _error(ErrorCode.ID_IN_USE)
-        validity = (parameter(self.signed.usd, 0x000D) or 2_592_000) * 1000
         packet = EndorsementPacket(self.key, record.node_id, token.node_key, record.x25519,
-                                   requested or token.roles, now_ms() + validity)
+                                   requested or token.roles,
+                                   now_ms() + self.endorsement_validity_ms())
         packet.sign(self.identity.signing)
         self.tables.nel.append(packet)
         self.tables.nodes.merge(token, record)
@@ -454,19 +454,47 @@ class NcpHandlers:  # pylint: disable=too-many-public-methods
         packet = self.endorsement
         if packet is None and self.token is not None and self.token.founder:
             # The founder endorses itself (no peer existed); see recette, open point.
+            # Signed afresh for each check with the validity of any packet (USD
+            # parameter 0x000D), not the token's expiry: the founder token admits
+            # once, for 7 days at most, and the founder must stay endorsed after
+            # it (EXPO-33). Its legitimacy is the founder token in the node table.
             packet = EndorsementPacket(self.key, self.node_id, self.key,
                                        self.identity.x25519_public, self.token.roles,
-                                       self.token.expires).sign(self.identity.signing)
+                                       now_ms() + self.endorsement_validity_ms()
+                                       ).sign(self.identity.signing)
         if packet is None:
             return _error(ErrorCode.NOT_AUTHORISED, "not endorsed")
         return _ok(packet.encode())
 
     async def _on_verify_endorsement(self: "Node", message: Message, ip: str) -> Answer:
         packet = EndorsementPacket.decode(message.body)
-        mine = any(p.encode() == packet.encode() for p in self.tables.nel)
+        # An earlier packet of a node this node still endorses is approved too:
+        # a renewal (EXPO-33) replaces the NEL entry while a peer may be checking
+        # the previous packet. Revocation removes the node from the NEL.
+        mine = packet.endorser == self.key and self.endorses(packet)
         founder = packet.endorser == self.key == packet.node_key and \
             self.token is not None and self.token.founder
         return _ok(Writer().boolean(mine or founder).bytes())
+
+    async def _on_renew_endorsement(self: "Node", message: Message, ip: str) -> Answer:
+        """Extension (EXPO-33): a node endorsed by this one gets a fresh packet.
+
+        The body is the packet it holds, expired or not. Same node, keys and
+        roles; new serial and expiry; it replaces the NEL entry.
+        """
+        reader = Reader(message.body)
+        held = EndorsementPacket.read(reader)
+        reader.end()
+        if held.node_key != message.sender or held.endorser != self.key \
+                or not self.endorses(held):
+            return _error(ErrorCode.NOT_AUTHORISED, "not a node endorsed by this one")
+        fresh = EndorsementPacket(self.key, held.node_id, held.node_key, held.node_x25519,
+                                  list(held.roles), now_ms() + self.endorsement_validity_ms())
+        fresh.sign(self.identity.signing)
+        self.tables.nel = [p for p in self.tables.nel if p.node_key != held.node_key] + [fresh]
+        self._save_admission()
+        self.event(f"Renewed the endorsement of {held.node_id}")
+        return _ok(fresh.encode())
 
     async def _on_notify_end_of_service(self: "Node", message: Message, ip: str) -> Answer:
         reader = Reader(message.body)

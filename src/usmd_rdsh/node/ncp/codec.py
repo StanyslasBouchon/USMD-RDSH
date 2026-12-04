@@ -46,6 +46,9 @@ class Command(IntEnum):
     OPERATE = 0x0016  # [ARCH 12.5], outside the drafts
     SEND_BALANCE = 0x0017  # extension: balance VIP owners, master -> nodes without the log
     BALANCE_STATUS = 0x0018  # extension: owner -> instance, does it take clients
+    # 0x0019 and 0x001A are taken by the balance standby work (SEND_BALANCE_STANDBY,
+    # BALANCE_TAKEOVER), not merged yet.
+    RENEW_ENDORSEMENT = 0x001B  # extension (EXPO-33): endorsed node -> endorser, fresh packet
 
 
 class MessageType(IntEnum):
