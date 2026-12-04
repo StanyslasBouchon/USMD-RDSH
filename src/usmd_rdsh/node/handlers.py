@@ -592,8 +592,45 @@ class NcpHandlers:  # pylint: disable=too-many-public-methods
             return _ok(ack_body(True))  # a voter reads its own log
         if term < self.balance_term:
             return _ok(ack_body(False))  # from a deposed master
+        self.balance_master = master
         self.set_balance_owners(owners, term)
         return _ok(ack_body(True))
+
+    async def _on_send_balance_standby(self: "Node", message: Message, ip: str) -> Answer:
+        """Send_balance with the standbys and epochs, for a node without the log."""
+        reader = Reader(message.body)
+        term, master = reader.u64(), reader.ident()
+        owners, standby, epochs = {}, {}, {}
+        for _ in range(reader.u16()):
+            service_id = reader.u16()
+            owners[service_id] = reader.ident()
+            epochs[service_id] = reader.u64()
+            node_id = reader.raw(26).rstrip(b"\0").decode("ascii", errors="replace")
+            if node_id:
+                standby[service_id] = node_id
+        reader.end()
+        entry = self.tables.nodes.get(message.sender)
+        voters = set(self.raft.voters if self.raft else {}) | set(self.known_voters)
+        if entry is None or entry.record.node_id != master or not (
+                entry.record.voter or master in voters):
+            return _error(ErrorCode.VOTERS_ONLY)
+        if self.raft is not None and self.raft.is_voter:
+            return _ok(ack_body(True))  # a voter reads its own log
+        if term < self.balance_term:
+            return _ok(ack_body(False))  # from a deposed master
+        self.balance_master = master
+        self.set_balance_owners(owners, term, standby=standby, epochs=epochs)
+        return _ok(ack_body(True))
+
+    async def _on_balance_takeover(self: "Node", message: Message, ip: str) -> Answer:
+        """The standby of a balance VIP took it over: the master ratifies it."""
+        reader = Reader(message.body)
+        service_id, epoch = reader.u16(), reader.u64()
+        reader.end()
+        entry = self.tables.nodes.get(message.sender)
+        if entry is None:
+            return _error(ErrorCode.UNKNOWN_KEY)
+        return _ok(ack_body(await self.accept_takeover(entry.record.node_id, service_id, epoch)))
 
     async def _on_balance_status(self: "Node", message: Message, ip: str) -> Answer:
         """The owner of a balance VIP asks whether our instance takes clients."""

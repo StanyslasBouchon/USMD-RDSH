@@ -2,6 +2,7 @@
 # pylint: disable=protected-access
 
 import asyncio
+from types import SimpleNamespace
 
 import pytest
 from nan_runtime.state import StateDirectory
@@ -18,7 +19,8 @@ from usmd_rdsh.node.ncp.codec import (
     UsdProperties,
 )
 from usmd_rdsh.node.node import Node
-from usmd_rdsh.node.raft import Raft, StateMachine, balance_record
+from usmd_rdsh.node.raft import Raft, StateMachine, balance_record, standby_record
+from usmd_rdsh.node.crypto import SigningKey
 from usmd_rdsh.node.services import Balance, ServiceFileError, parse_service_file
 from usmd_rdsh.node.states import State
 from usmd_rdsh.node.wire import Reader
@@ -43,13 +45,15 @@ def test_balance_is_read_from_the_service_file():
     (plain,) = parse_service_file("name: pg\nexpose: {port: 5432}\n"
                                   "balance: {vip: 192.168.1.50, port: 5432}\n")
     assert plain.balance == Balance("192.168.1.50/32", 5432, 0, "snat")
+    (direct,) = parse_service_file("name: pg\nexpose: {port: 5432}\n"
+                                   "balance: {vip: 192.168.1.50/24, port: 5432, mode: dr}\n")
+    assert direct.balance.mode == "dr"
     for wrong, reason in (("{vip: 192.168.1.50, port: 0}", "1 to 65535"),
                           ("{vip: nowhere, port: 80}", "IPv4 address/prefix"),
                           ("{vip: 224.0.0.5, port: 80}", "cannot be held"),
                           ("{vip: 192.168.1.255/24, port: 80}", "cannot be held"),
                           ("{vip: 192.168.1.50, port: 80, vlan: 4095}", "VLAN id"),
-                          ("{vip: 192.168.1.50, port: 80, mode: dr}", "not available yet"),
-                          ("{vip: 192.168.1.50, port: 80, mode: nat}", "is snat"),
+                          ("{vip: 192.168.1.50, port: 80, mode: nat}", "is snat or dr"),
                           ("{address: 192.168.1.50}", "has vip")):
         with pytest.raises(ServiceFileError, match=reason):
             parse_service_file(f"name: x\nexpose: {{port: 80}}\nbalance: {wrong}\n")
@@ -64,14 +68,17 @@ def test_balance_is_read_from_the_service_file():
 # -- the kernel side: nftables, the VIP, ARP ---------------------------------------------
 
 
-def test_connections_are_spread_in_turn_with_address_substitution():
+def test_connections_are_spread_by_hash_with_the_vip_substituted():
     text = ruleset([PLAN])
     assert text.startswith("table ip usmd_balance\ndelete table ip usmd_balance\n")
-    rule = ("ip daddr 192.168.1.50 tcp dport 5432 dnat ip to numgen inc mod 2 map "
-            "{ 0 : 10.80.0.20 . 5432, 1 : 192.168.1.12 . 60209 }")
+    rule = ("ip daddr 192.168.1.50 tcp dport 5432 dnat ip to jhash ip saddr . tcp sport "
+            "mod 2 seed 0x55534d44 map { 0 : 10.80.0.20 . 5432, 1 : 192.168.1.12 . 60209 }")
     assert text.count(rule) == 2  # prerouting, and output for the owner itself
     assert "priority -101" in text  # before the exposure table
-    assert "ct original ip daddr 192.168.1.50 masquerade" in text
+    # The VIP itself, the same on every holder: the instance keeps its peer.
+    assert "ct original ip daddr 192.168.1.50 snat ip to 192.168.1.50" in text
+    in_vlan = Plan("pg", "192.168.1.50/24", "eth0", 30, 5432, "tcp", PLAN.backends)
+    assert "ct original ip daddr 192.168.1.50 masquerade" in ruleset([in_vlan])
     # No instance takes clients: no rule, the VIP refuses connections.
     empty = Plan("pg", "192.168.1.50/24", "eth0", 0, 5432, "tcp")
     assert ruleset([empty]) == ruleset([]) == \
@@ -194,6 +201,22 @@ def test_balance_records():
     assert balance_record(1, 0x0D1, None).type == RecordType.BALANCE_RELEASE
 
 
+def test_standby_records_and_epochs():
+    state = StateMachine()
+    for record in (balance_record(1, 0x0D1, IDS[0]), standby_record(1, 0x0D1, IDS[1]),
+                   standby_record(1, 0x0D2, IDS[2]), standby_record(1, 0x0D2, None)):
+        state.apply(LogRecord.read(Reader(record.encode())))
+    assert (state.balance, state.standby, state.epoch) == \
+        ({0x0D1: IDS[0]}, {0x0D1: IDS[1]}, {0x0D1: 1})
+    state.apply(balance_record(2, 0x0D1, IDS[1]))  # the standby becomes the owner
+    assert (state.balance, state.standby, state.epoch) == ({0x0D1: IDS[1]}, {}, {0x0D1: 2})
+    state.apply(standby_record(2, 0x0D1, IDS[2]))
+    state.apply(balance_record(3, 0x0D1, None))  # released: no standby either
+    assert (state.balance, state.standby, state.epoch) == ({}, {}, {0x0D1: 3})
+    assert state.copy().epoch == state.epoch and state.copy().epoch is not state.epoch
+    assert standby_record(1, 0x0D1, None).type == RecordType.BALANCE_STANDBY_RELEASE
+
+
 def test_balance_owners_are_snapshotted_and_persisted(tmp_path):
     async def scenario():
         cluster = Cluster(tmp_path, snapshot_page_bytes=400)
@@ -209,6 +232,17 @@ def test_balance_owners_are_snapshotted_and_persisted(tmp_path):
             assert lagging.state.balance == {0x0D1: IDS[1], 0x0D2: IDS[0]}
             reloaded = Raft(IDS[2], b"\x03" * 32, tmp_path / f"{IDS[2]}.json", None)
             assert reloaded.state.balance == {0x0D1: IDS[1], 0x0D2: IDS[0]}
+            assert await leader.propose([standby_record(leader.term, 0x0D1, IDS[0])], 3.0)
+            cluster.down.add(lagging.node_id)
+            assert await leader.propose([balance_record(leader.term, 0x0D2, IDS[1])], 3.0)
+            leader.compact()
+            cluster.down.clear()
+            await until(lambda: lagging.snapshot_index == leader.snapshot_index)
+            assert lagging.state.standby == {0x0D1: IDS[0]}
+            assert lagging.state.epoch == {0x0D1: 1, 0x0D2: 2}
+            reloaded = Raft(IDS[2], b"\x03" * 32, tmp_path / f"{IDS[2]}.json", None)
+            assert (reloaded.state.standby, reloaded.state.epoch) == \
+                ({0x0D1: IDS[0]}, {0x0D1: 1, 0x0D2: 2})
         finally:
             await cluster.stop()
     asyncio.run(scenario())
@@ -295,8 +329,8 @@ def test_show_service_balance(tmp_path):
             node.refresh_balance()
             (row,) = balance_rows()
             assert row["owner"] == f"{node.node_id} (self)" and row["interface"] == "eth0.30"
-            assert row["instances"] == "10.80.0.20:5432" and row["port"] == "5432/tcp"
-            assert "SNAT" in _balance_text([row])
+            assert row["instances"] == "10.80.0.20:5432" and row["port"] == "5432/tcp snat"
+            assert "direct return" in _balance_text([row])
         finally:
             RUNTIME.node = None
     asyncio.run(scenario())
@@ -317,4 +351,235 @@ def test_an_owner_that_no_longer_runs_the_service_is_replaced(tmp_path):
         node._sync_balance()
         assert node.balance_owners == {}
         assert any("no longer declared" in e for e in node.events)
+    asyncio.run(scenario())
+
+
+def test_master_elects_a_standby_and_prefers_it_after_the_owner(tmp_path):
+    async def scenario():
+        node, _ = _master(tmp_path)
+        hosts = sorted([node.node_id, IDS[1]])
+        node.service_hosts = lambda name: list(hosts)
+        assert await node.elect_balance()
+        assert await node.elect_balance()
+        state = node.raft.state
+        assert state.balance == {0x0D1: hosts[0]} and state.standby == {0x0D1: hosts[1]}
+        assert not await node.elect_balance()
+        old = state.balance[0x0D1]
+        hosts.remove(old)  # the owner stops serving: its standby holds the VIP
+        assert await node.elect_balance()
+        assert state.balance == {0x0D1: hosts[0]} and state.standby == {}
+        assert not await node.elect_balance()  # no other host: no standby
+        hosts.append(old)
+        hosts.sort()
+        assert await node.elect_balance()
+        assert state.standby == {0x0D1: old} and state.epoch == {0x0D1: 2}
+        node._sync_balance()
+        reader = Reader(node.balance_standby_body())
+        assert reader.u64() >= 1 and reader.ident() == node.node_id and reader.u16() == 1
+        assert (reader.u16(), reader.ident(), reader.u64()) == (0x0D1, state.balance[0x0D1], 2)
+        assert reader.raw(26).decode() == old
+    asyncio.run(scenario())
+
+
+OWNER_KEY = SigningKey.generate()
+OWNER = IDS[1]
+
+
+def _peer(node: Node, address: str = "10.80.1.2") -> None:
+    """OWNER, signing with OWNER_KEY, at *address*, in this node's table."""
+    peer = SimpleNamespace(key=OWNER_KEY.public, record=SimpleNamespace(
+        node_id=OWNER, address=address))
+    node.tables.nodes.by_id = lambda node_id: peer if node_id == OWNER else None
+
+
+def _standby(tmp_path) -> tuple[Node, FakeSystem]:
+    """This node is the standby of the VIP of pg (0x0D1), epoch 3; OWNER holds it."""
+    node, fake = _master(tmp_path)
+    node.raft = None  # a node outside the configuration
+    _peer(node)
+    node.service_hosts = lambda name: sorted([node.node_id, OWNER])
+    node.set_balance_owners({0x0D1: OWNER}, 1, standby={0x0D1: node.node_id},
+                            epochs={0x0D1: 3})
+    return node, fake
+
+
+_SENT = iter(range(1, 10**6))
+
+
+def _advert(kind=balance.HELD, epoch=3, nodes=(OWNER,), key=OWNER_KEY, timestamp=None):
+    """Each one a millisecond after the previous: one in the same millisecond is a replay."""
+    from usmd_rdsh.node.wire import now_ms  # pylint: disable=import-outside-toplevel
+    timestamp = timestamp or now_ms() + next(_SENT)
+    return balance.Advert(kind, 0x0D1, epoch, OWNER, timestamp, nodes).sign(key)
+
+
+def test_advertisements_are_checked():
+    data = _advert(nodes=(OWNER, IDS[2]))
+    ad, body, signature = balance.Advert.decode(data)
+    assert (ad.kind, ad.service, ad.epoch, ad.sender, ad.nodes) == \
+        (balance.HELD, 0x0D1, 3, OWNER, (OWNER, IDS[2]))
+    assert balance.Advert.valid(OWNER_KEY.public, body, signature)
+    assert not balance.Advert.valid(SigningKey.generate().public, body, signature)
+    for wrong in (data[:40], b"\x02" + data[1:], data[:1] + b"\x07" + data[2:]):
+        with pytest.raises(ValueError):
+            balance.Advert.decode(wrong)
+
+
+def test_the_standby_takes_the_vip_over_once_the_owner_is_silent(tmp_path):
+    node, fake = _standby(tmp_path)
+    assert node.balancer.plans == [] and node.balance_holding() == set()
+    node.tick_adverts(now=10**9)  # never heard: not armed, the master decides
+    assert node.balance_takeover == {}
+    node.on_advert(_advert(key=SigningKey.generate()), "10.80.1.2")  # forged
+    node.on_advert(_advert(), "10.80.1.9")  # from elsewhere
+    node.on_advert(_advert(epoch=2), "10.80.1.2")  # an earlier epoch
+    assert node.balance_heard == {}
+    node.on_advert(_advert(), "10.80.1.2")
+    heard = node.balance_heard[0x0D1]
+    assert heard[0] == 3
+    node.on_advert(_advert(timestamp=1), "10.80.1.2")  # older than the last one
+    assert node.balance_heard[0x0D1] == heard
+    node.tick_adverts(now=heard[1] + 0.5)  # 2.5 intervals of 200 ms: still the owner's
+    assert node.balance_takeover == {}
+    node.tick_adverts(now=heard[1] + 0.7)
+    assert node.balance_takeover == {0x0D1: 3} and node.balance_holding() == {0x0D1}
+    (plan,) = node.balancer.plans
+    # The owner's instance, as it advertised it, and this node's own, in node id order.
+    expected = sorted([(OWNER, ("10.80.1.2", 60209)), (node.node_id, ("10.80.0.20", 5432))])
+    assert plan.backends == tuple(b for _, b in expected)
+    assert plan.nodes == tuple(n for n, _ in expected)
+    assert "ip addr add 192.168.1.50/24 dev eth0.30" in fake.calls
+    assert any("taken over from" in e for e in node.events)
+    # The master's next decision ends the takeover: this node owns epoch 4.
+    node.set_balance_owners({0x0D1: node.node_id}, 2, epochs={0x0D1: 4})
+    assert node.balance_takeover == {} and node.balance_holding() == {0x0D1}
+    # Or another node: the VIP is released here.
+    node.set_balance_owners({0x0D1: OWNER}, 3, epochs={0x0D1: 5})
+    assert node.balancer.plans == []
+
+
+def test_the_owner_yields_to_its_standby(tmp_path):
+    node, fake = _master(tmp_path)
+    _peer(node)
+    node.set_balance_owners({0x0D1: node.node_id}, 1, standby={0x0D1: OWNER},
+                            epochs={0x0D1: 3})
+    assert node.balancer.plans
+    node.on_advert(_advert(kind=balance.HELD), "10.80.1.2")  # not from its owner: ignored
+    assert node.balance_yielded == {}
+    node.on_advert(_advert(kind=balance.TAKEOVER), "10.80.1.2")
+    assert node.balance_yielded == {0x0D1: 3} and node.balancer.plans == []
+    assert "ip addr del 192.168.1.50/24 dev eth0.30" in fake.calls
+    sent = []
+    node._adverts = SimpleNamespace(sendto=lambda data, to: sent.append(to))
+    node.tick_adverts()
+    assert sent == []  # no longer holds: no advertisement
+
+
+def test_the_holder_advertises_to_the_other_of_the_pair(tmp_path):
+    node, _ = _master(tmp_path)
+    _peer(node)
+    node.set_balance_owners({0x0D1: node.node_id}, 1, standby={0x0D1: OWNER},
+                            epochs={0x0D1: 3})
+    sent = []
+    node._adverts = SimpleNamespace(sendto=lambda data, to: sent.append((data, to)))
+    node.tick_adverts()
+    ((data, to),) = sent
+    ad, body, signature = balance.Advert.decode(data)
+    assert to == ("10.80.1.2", 5223) and ad.kind == balance.HELD and ad.epoch == 3
+    assert ad.nodes == (node.node_id,) and ad.sender == node.node_id
+    assert balance.Advert.valid(node.key, body, signature)
+
+
+def test_the_master_ratifies_a_takeover(tmp_path):
+    async def scenario():
+        node, _ = _master(tmp_path)
+        raft = node.raft
+        assert await raft.propose([balance_record(raft.term, 0x0D1, IDS[1]),
+                                   standby_record(raft.term, 0x0D1, node.node_id)], 5)
+        assert raft.state.epoch == {0x0D1: 1}
+        assert not await node.accept_takeover(node.node_id, 0x0D1, 0)  # another epoch
+        assert not await node.accept_takeover(IDS[1], 0x0D1, 1)  # not the standby
+        assert await node.ratify_takeover(0x0D1, 1)  # the master is the standby itself
+        assert raft.state.balance == {0x0D1: node.node_id} and raft.state.standby == {}
+        assert raft.state.epoch == {0x0D1: 2}
+        assert any("takeover is ratified" in e for e in node.events)
+    asyncio.run(scenario())
+
+
+# -- direct return ------------------------------------------------------------------------
+
+
+def test_buckets_are_order_free_and_a_leaving_node_moves_only_its_own():
+    nodes = (IDS[0], IDS[1], IDS[2])
+    table = balance.buckets(nodes)
+    assert len(table) == balance.BUCKETS and set(table) == {0, 1, 2}
+    by_node = [nodes[i] for i in table]
+    shuffled = (IDS[2], IDS[0], IDS[1])
+    assert [shuffled[i] for i in balance.buckets(shuffled)] == by_node  # order-free
+    left = (IDS[0], IDS[2])  # IDS[1] leaves
+    after = [left[i] for i in balance.buckets(left)]
+    moved = [b for b in range(balance.BUCKETS) if after[b] != by_node[b]]
+    assert moved and all(by_node[b] == IDS[1] for b in moved)
+    assert balance.buckets(()) == []
+
+
+DR_PLAN = Plan("pg", "192.168.1.50/24", "eth0", 0, 5432, "tcp",
+               (("192.168.1.11", 5432), ("192.168.1.12", 5432)), "10.80.0.20",
+               (IDS[0], IDS[1]), "dr", "192.168.1.11")
+
+
+def test_the_holder_forwards_frames_as_they_are():
+    assert DR_PLAN.dnat() == "" and not DR_PLAN.forwards
+    text = balance.dr_ruleset([DR_PLAN])
+    assert text.startswith("table netdev usmd_balance_dr\ndelete table netdev usmd_balance_dr\n")
+    assert 'fwd ip to 192.168.1.12 device "eth0"' in text
+    assert "fwd ip to 192.168.1.11" not in text  # its own instance: let up
+    assert 'type filter hook ingress device "eth0" priority -100' in text
+    rule = next(line for line in text.splitlines() if "jhash" in line)
+    assert rule.strip().startswith("ip daddr 192.168.1.50 tcp dport 5432 jhash ip saddr . "
+                                   "tcp sport mod 256 seed 0x55534d44 vmap {")
+    table = balance.buckets(DR_PLAN.nodes)
+    assert f"0 : {'accept' if table[0] == 0 else 'jump to_0_1'}" in rule
+    assert rule.count(" : ") == balance.BUCKETS
+    in_vlan = Plan("pg", "192.168.1.50/24", "eth0", 30, 5432, "tcp", DR_PLAN.backends,
+                   "10.80.0.20", DR_PLAN.nodes, "dr", "192.168.1.11")
+    vlan_text = balance.dr_ruleset([in_vlan])
+    assert 'hook ingress device "eth0.30"' in vlan_text and "chain in_eth0_30" in vlan_text
+    assert 'fwd ip to 192.168.1.12 device "eth0"' in vlan_text  # the instances: physical
+    assert balance.dr_ruleset([PLAN]) == \
+        "table netdev usmd_balance_dr\ndelete table netdev usmd_balance_dr\n"  # snat only
+
+
+def test_every_host_reaches_its_instance_from_the_vip():
+    served = balance.Served("pg", "192.168.1.50", 5432, "tcp", "10.80.0.20", 5432,
+                            ("192.168.0.0/16",))
+    text = ruleset([], [served])
+    assert ('ip saddr { 192.168.0.0/16 } ip daddr 192.168.1.50 tcp dport 5432 '
+            'dnat ip to 10.80.0.20:5432 comment "pg"') in text
+    assert "postrouting" not in text and "chain output" not in text  # nothing substituted
+
+
+def test_a_direct_return_owner_and_its_hosts(tmp_path):
+    async def scenario():
+        node, fake = _master(tmp_path)
+        node.signed.mutations["db"] = MutationProperties("db", 2, 1000, 1, 3, PG_FILE.replace(
+            b"vlan: 30}", b"vlan: 0, mode: dr}")).sign(node.authority.usc)
+        node.settings.address = "192.168.1.11"
+        node.refresh_balance()  # a host, not the owner: its instance only
+        assert node.balancer.plans == []
+        (served,) = node.balancer.served
+        assert (served.address, served.port, served.instance, served.instance_port) == \
+            ("192.168.1.50", 5432, "10.80.0.20", 5432)
+        assert any("dnat ip to 10.80.0.20:5432" in c for c in fake.calls)
+        assert await node.elect_balance()
+        node._sync_balance()
+        node.refresh_balance()
+        (plan,) = node.balancer.plans
+        assert (plan.mode, plan.me, plan.backends) == \
+            ("dr", "192.168.1.11", (("192.168.1.11", 5432),))
+        applied = fake.calls[-1]
+        assert "table netdev usmd_balance_dr {" in applied and "accept" in applied
+        assert "ip addr add 192.168.1.50/24 dev eth0" in fake.calls
+        node.balancer.stop()
+        assert fake.calls[-1].endswith("delete table netdev usmd_balance_dr\n>")
     asyncio.run(scenario())

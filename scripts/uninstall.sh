@@ -127,6 +127,7 @@ rm -f "${SUDOERS_FILE}" "${ROOT_RELAY}"
 rm -f "${SYSCTL_FILE}"
 command -v nft &>/dev/null && nft delete table ip usmd 2>/dev/null || true
 command -v nft &>/dev/null && nft delete table ip usmd_balance 2>/dev/null || true
+command -v nft &>/dev/null && nft delete table netdev usmd_balance_dr 2>/dev/null || true
 if [[ "${KEEP_CONFIG}" == "false" ]]; then
     rm -rf "${ROOT_COMMANDS_DIR}"
 fi

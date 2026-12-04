@@ -69,7 +69,7 @@ SEQUENCES = ("build", "unbuild", "emergency", "check_health", "update",
 DEFAULT_TIMEOUT = 300
 KNOWN_KEYS = {"name", "type", "dependencies", "sp", "files", "expose", "balance", *SEQUENCES}
 PROTOCOLS = ("tcp", "udp")
-BALANCE_MODES = ("snat",)  # dr (direct return) comes later
+BALANCE_MODES = ("snat", "dr")  # address substitution, direct return
 #: A file delivered with a service: a plain name, no directory, not hidden.
 FILE_NAME = re.compile(r"^[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}$")
 #: Every file of one service together, decoded; the mutation travels in one
@@ -230,10 +230,8 @@ def _parse_balance(value: object, expose: Exposure | None) -> Balance | None:
     if not isinstance(vlan, int) or isinstance(vlan, bool) or not 0 <= vlan <= 4094:
         raise ServiceFileError("'balance: vlan' is 0 (none) or a VLAN id, 1 to 4094")
     mode = value.get("mode", "snat")
-    if mode == "dr":
-        raise ServiceFileError("'balance: mode dr' (direct return) is not available yet: snat")
     if mode not in BALANCE_MODES:
-        raise ServiceFileError("'balance: mode' is snat")
+        raise ServiceFileError("'balance: mode' is snat or dr")
     return Balance(str(interface), port, vlan, mode)
 
 

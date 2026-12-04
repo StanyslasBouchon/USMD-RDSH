@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import ipaddress
+import time
 
 from nan_actions import action
 from pydantic import BaseModel
@@ -210,6 +211,8 @@ class BalanceRow(BaseModel):
     port: str
     interface: str
     owner: str
+    standby: str
+    here: str
     instances: str
 
 
@@ -219,7 +222,7 @@ def balance_rows() -> list[dict]:
     node = RUNTIME.node
     if node is None:
         return []
-    held ={p.service: p for p in node.balancer.plans}
+    held = {p.service: p for p in node.balancer.plans}
     rows = []
     for service_id, spec in node.balanced_services().items():
         owner = node.balance_owners.get(service_id, "")
@@ -231,26 +234,50 @@ def balance_rows() -> list[dict]:
         else:
             instances = "-"
         hosts = node.service_hosts(spec.name)
+        standby = node.balance_standby.get(service_id, "")
         rows.append({
             "service": spec.name,
             "vip": spec.balance.vip + (f" vlan {spec.balance.vlan}" if spec.balance.vlan else ""),
-            "port": f"{spec.balance.port}/{spec.expose.protocol}",
+            "port": f"{spec.balance.port}/{spec.expose.protocol} {spec.balance.mode}",
             "interface": plan.device if plan is not None else "",
             "owner": (owner + " (self)" if owner == node.node_id else owner) if owner
             else "none" + ("" if hosts else " (no Active node runs it)"),
+            "standby": (standby + " (self)" if standby == node.node_id else standby) or "none",
+            "here": _balance_here(node, service_id, plan is not None),
             "instances": instances,
         })
     return rows
 
 
+def _balance_here(node, service_id: int, held: bool) -> str:
+    """What this node does for the VIP of *service_id*."""
+    epoch = node.balance_epoch.get(service_id)
+    if service_id in node.balance_takeover and node.balance_takeover[service_id] == epoch:
+        return "holds (taken over, until the master ratifies)" if held else "took over"
+    if held:
+        return "holds"
+    if node.balance_owners.get(service_id) == node.node_id:
+        if service_id in node.balance_yielded and node.balance_yielded[service_id] == epoch:
+            return "yielded to the standby"
+        return "owner, VIP not held"
+    if node.balance_standby.get(service_id) == node.node_id:
+        heard = node.balance_heard.get(service_id)
+        if heard is not None and heard[0] == epoch:
+            return f"standby, owner heard {time.monotonic() - heard[1]:.1f} s ago"
+        return "standby, no advertisement yet (failover by the master only)"
+    return "-"
+
+
 def _balance_text(rows: list[dict]) -> str:
     node = RUNTIME.node
     text = table(rows, [("service", "Service"), ("vip", "VIP"), ("port", "Port"),
-                        ("owner", "Owner"), ("interface", "Interface"),
-                        ("instances", "Connections go to")])
+                        ("owner", "Owner"), ("standby", "Standby"), ("here", "This node"),
+                        ("interface", "Interface"), ("instances", "Connections go to")])
     error = node.balancer.error if node is not None else ""
     return text + (f"\n\nBalance: {error}" if error else
-                   "\n\nOwner elected by the USD master; address substitution (SNAT).")
+                   "\n\nOwner and standby elected by the USD master; the standby takes the "
+                   "VIP over after 3 missed advertisements; snat: address substitution, "
+                   "dr: direct return (the instance sees the client).")
 
 
 @action(cli="show service balance",

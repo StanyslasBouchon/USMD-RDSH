@@ -20,7 +20,8 @@ CONTEXT = b"USMD-NCP-v1"
 
 class Command(IntEnum):
     """The twenty-one commands [6.1], Send_operators and Operate [ARCH 12.4, 12.5],
-    Send_balance and Balance_status (extension, node/balance.py)."""
+    Send_balance, Balance_status, Send_balance_standby and Balance_takeover
+    (extension, node/balance.py)."""
 
     GET_STATUS = 0x0001
     CHECK_DISTANCE_TO_NODE = 0x0002
@@ -46,6 +47,8 @@ class Command(IntEnum):
     OPERATE = 0x0016  # [ARCH 12.5], outside the drafts
     SEND_BALANCE = 0x0017  # extension: balance VIP owners, master -> nodes without the log
     BALANCE_STATUS = 0x0018  # extension: owner -> instance, does it take clients
+    SEND_BALANCE_STANDBY = 0x0019  # extension: owners, standbys and epochs, master -> nodes
+    BALANCE_TAKEOVER = 0x001A  # extension: standby -> master, it holds the VIP now
 
 
 class MessageType(IntEnum):
@@ -627,6 +630,8 @@ class RecordType(IntEnum):
     DEPOSE_OPERATOR = 0x07
     BALANCE_OWNER = 0x08  # extension: the node holding a service's balance VIP
     BALANCE_RELEASE = 0x09
+    BALANCE_STANDBY = 0x0A  # extension: the node taking the VIP over when the owner is silent
+    BALANCE_STANDBY_RELEASE = 0x0B
 
 
 @dataclass(frozen=True, slots=True)
@@ -641,7 +646,8 @@ class LogRecord:
     @classmethod
     def read(cls, reader: Reader) -> "LogRecord":
         term, kind, data = reader.u64(), reader.u8(), reader.blob()
-        expected = {1: 62, 2: 4, 3: 58, 4: 26, 5: 0, 6: 27, 7: 27, 8: 28, 9: 2}.get(kind)
+        expected = {1: 62, 2: 4, 3: 58, 4: 26, 5: 0, 6: 27, 7: 27, 8: 28, 9: 2,
+                    10: 28, 11: 2}.get(kind)
         if expected is None or len(data) != expected:
             raise WireError("malformed Raft record")
         return cls(term, kind, data)

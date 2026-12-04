@@ -57,8 +57,15 @@ from usmd_rdsh.node.ncp.codec import (
 from usmd_rdsh.node.ncp.transport import NcpRemoteError, NcpTimeout, NcpTransport
 from usmd_rdsh.node.nndp import Neighbor, NndpHooks, NndpService
 from usmd_rdsh.node import balance
-from usmd_rdsh.node.balance import BalanceHost, Plan
-from usmd_rdsh.node.raft import Raft, assign_record, balance_record, operator_record, voter_record
+from usmd_rdsh.node.balance import BalanceHost, Plan, Served
+from usmd_rdsh.node.raft import (
+    Raft,
+    assign_record,
+    balance_record,
+    operator_record,
+    standby_record,
+    voter_record,
+)
 from usmd_rdsh.node.services import (
     NEEDS_ADDRESS,
     ServiceRunner,
@@ -129,6 +136,8 @@ class LocalSettings:  # pylint: disable=too-many-instance-attributes
     sp_margin: float = 0.1
     service_data: dict = field(default_factory=dict)  # service -> data path [ARCH 7.1]
     balance_interface: str = ""  # physical interface of the balance VIPs ("": the node's)
+    balance_advert_ms: int = 200  # holder -> standby advertisements; takeover after 3 missed
+    balance_advert_port: int = 5223
     sp_flow_idle: float = 300.0
     sp_pending: int = 32
     sp_ineligible: float = 30.0
@@ -202,10 +211,20 @@ class Node(NcpHandlers):  # pylint: disable=too-many-instance-attributes,too-man
         self.exposure = ExposureTable()
         self.probes: dict[str, bool] = {}  # service -> last probe: does it take clients
         self._peers_seen: dict[str, tuple[str, ...]] = {}  # service -> USMD_PEERS last run
-        # Balance VIPs (extension, node/balance.py): the owner the master elected
-        # per service id, as last known, and what the owner learnt of the instances.
+        # Balance VIPs (extension, node/balance.py): the owner and the standby the
+        # master elected per service id, as last known, and what the holder learnt
+        # of the instances.
         self.balance_owners: dict[int, str] = {}
+        self.balance_standby: dict[int, str] = {}
+        self.balance_epoch: dict[int, int] = {}
         self.balance_term = 0
+        self.balance_master = ""  # sender of the last Send_balance(_standby)
+        self.balance_takeover: dict[int, int] = {}  # service id -> epoch taken over
+        self.balance_yielded: dict[int, int] = {}  # service id -> epoch yielded to the standby
+        self.balance_heard: dict[int, tuple[int, float]] = {}  # as standby: (epoch, when)
+        self.balance_advert_nodes: dict[int, tuple[str, ...]] = {}  # last advertised
+        self.balance_seen: dict[tuple[int, str], int] = {}  # (service, sender) -> timestamp
+        self._adverts: asyncio.DatagramTransport | None = None
         self.balance_status: dict[tuple[int, str], int] = {}  # (service id, node) -> status
         self._balance_default: tuple[str, str] | None = None  # (address, its interface)
         self.balancer = BalanceHost(on_change=self._save_balance)
@@ -359,10 +378,11 @@ class Node(NcpHandlers):  # pylint: disable=too-many-instance-attributes,too-man
         await self._start_nndp()
         await self.start_sp()
         self._start_raft()
+        await self._start_adverts()
         loops = [self._bootstrap_loop, self._load_loop, self._distance_loop,
                  self._properties_loop, self._reconcile_loop, self._healing_loop,
                  self._health_loop, self._dependency_loop, self._maintenance_loop,
-                 self._peers_loop, self._balance_loop]
+                 self._peers_loop, self._balance_loop, self._advert_loop]
         self._tasks = [asyncio.create_task(loop(), name=loop.__name__) for loop in loops]
         if self.mutation:
             self._tasks.append(asyncio.create_task(self.resume_mutation(), name="resume_mutation"))
@@ -425,6 +445,9 @@ class Node(NcpHandlers):  # pylint: disable=too-many-instance-attributes,too-man
             await self.raft.stop()
         if self.ncp:
             self.ncp.close()
+        if self._adverts is not None:
+            self._adverts.close()
+            self._adverts = None
         await self.stop_sp()
 
     async def _start_ncp(self) -> None:
@@ -1450,8 +1473,11 @@ class Node(NcpHandlers):  # pylint: disable=too-many-instance-attributes,too-man
         """The master's side; at most one change per call, True when made.
 
         The owner stays while it is Active and runs the service; otherwise the
-        oldest such node (smallest ULID) is elected at once - the VIP must not
-        wait as long as an operator role. Without any, the VIP is released.
+        standby, if it still serves, else the oldest such node (smallest ULID),
+        is elected at once - the VIP must not wait as long as an operator role.
+        Without any, the VIP is released. Then the standby: kept while it
+        serves, else the oldest host other than the owner; none when there is
+        no other host.
         """
         raft = self.raft
         if raft is None or not raft.is_leader:
@@ -1467,26 +1493,47 @@ class Node(NcpHandlers):  # pylint: disable=too-many-instance-attributes,too-man
                 return True
         for service_id, spec in wanted.items():
             owner = raft.state.balance.get(service_id)
+            standby = raft.state.standby.get(service_id)
             hosts = self.service_hosts(spec.name)
-            if owner in hosts:
-                continue
-            if not hosts:
-                if owner is None:
-                    continue
-                if await raft.propose([balance_record(raft.term, service_id, None)], 5):
-                    self.event(f"Balance VIP of {spec.name} released: no Active node runs it",
+            if owner not in hosts:
+                if not hosts:
+                    if owner is None:
+                        continue
+                    if await raft.propose([balance_record(raft.term, service_id, None)], 5):
+                        self.event(f"Balance VIP of {spec.name} released: no Active node runs it",
+                                   logging.WARNING)
+                    return True
+                chosen = standby if standby in hosts else hosts[0]
+                if await raft.propose([balance_record(raft.term, service_id, chosen)], 5):
+                    self.event(f"{chosen} holds the balance VIP of {spec.name} "
+                               f"({spec.balance.vip})" + (f", instead of {owner}" if owner else ""),
                                logging.WARNING)
                 return True
-            if await raft.propose([balance_record(raft.term, service_id, hosts[0])], 5):
-                self.event(f"{hosts[0]} holds the balance VIP of {spec.name} "
-                           f"({spec.balance.vip})" + (f", instead of {owner}" if owner else ""),
-                           logging.WARNING)
+            others = [h for h in hosts if h != owner]
+            if standby in others:
+                continue
+            if not others and standby is None:
+                continue
+            chosen = others[0] if others else None
+            if await raft.propose([standby_record(raft.term, service_id, chosen)], 5):
+                self.event(f"{chosen} is the standby of the balance VIP of {spec.name}"
+                           if chosen else f"Balance VIP of {spec.name}: no standby "
+                           "(no other Active node runs it)", logging.WARNING)
             return True
         return False
 
-    def set_balance_owners(self, owners: dict[int, str], term: int) -> None:
+    def set_balance_owners(self, owners: dict[int, str], term: int, *,
+                           standby: dict[int, str] | None = None,
+                           epochs: dict[int, int] | None = None) -> None:
+        """The master's decisions, as last known. A takeover or a yield holds for
+        the epoch it was made in: the next decision of the master ends it."""
         self.balance_owners = dict(owners)
+        self.balance_standby = dict(standby or {})
+        self.balance_epoch = dict(epochs or {})
         self.balance_term = max(self.balance_term, term)
+        for marks in (self.balance_takeover, self.balance_yielded):
+            for service_id in [s for s, e in marks.items() if self.balance_epoch.get(s) != e]:
+                del marks[service_id]
         self.refresh_balance()
 
     def _sync_balance(self) -> None:
@@ -1494,8 +1541,12 @@ class Node(NcpHandlers):  # pylint: disable=too-many-instance-attributes,too-man
         raft = self.raft
         if raft is None or not raft.is_voter or not raft.commit_index:
             return
-        if raft.state.balance != self.balance_owners or raft.term > self.balance_term:
-            self.set_balance_owners(raft.state.balance, raft.term)
+        state = raft.state
+        if (state.balance, state.standby, state.epoch) != (
+                self.balance_owners, self.balance_standby, self.balance_epoch) or \
+                raft.term > self.balance_term:
+            self.set_balance_owners(state.balance, raft.term, standby=state.standby,
+                                    epochs=state.epoch)
 
     def balance_body(self) -> bytes:
         """Send_balance (0x0017): term ‖ master ‖ List<(service id, owner)>."""
@@ -1505,12 +1556,31 @@ class Node(NcpHandlers):  # pylint: disable=too-many-instance-attributes,too-man
             out.u16(service_id).ident(node_id)
         return out.bytes()
 
+    def balance_standby_body(self) -> bytes:
+        """Send_balance_standby (0x0019): term ‖ master
+        ‖ List<(service id, owner, epoch (64), standby (26 bytes, zeros: none))>."""
+        out = Writer().u64(self.balance_term).ident(self.node_id)
+        out.u16(len(self.balance_owners))
+        for service_id, node_id in sorted(self.balance_owners.items()):
+            standby = self.balance_standby.get(service_id, "")
+            out.u16(service_id).ident(node_id).u64(self.balance_epoch.get(service_id, 0))
+            out.raw(standby.encode("ascii").ljust(26, b"\0"))
+        return out.bytes()
+
     async def announce_balance(self) -> None:
-        """The master tells the nodes outside the configuration, which have no log."""
-        body = self.balance_body()
+        """The master tells the nodes outside the configuration, which have no log:
+        Send_balance_standby, or Send_balance to a node of an earlier version."""
+        body, plain = self.balance_standby_body(), self.balance_body()
         voters = self.raft.voters if self.raft else {}
-        await asyncio.gather(*(self._quiet(self.call(n, Command.SEND_BALANCE, body))
-                               for n in self.active_nodes() if n not in voters))
+
+        async def tell(node_id: str) -> None:
+            try:
+                await self.call(node_id, Command.SEND_BALANCE_STANDBY, body)
+            except NcpRemoteError:
+                await self.call(node_id, Command.SEND_BALANCE, plain)
+
+        await asyncio.gather(*(self._quiet(tell(n)) for n in self.active_nodes()
+                               if n not in voters))
 
     def balance_answer(self, service_id: int) -> int:
         """Balance_status (0x0018): does this node's instance of *service_id* take clients."""
@@ -1520,12 +1590,23 @@ class Node(NcpHandlers):  # pylint: disable=too-many-instance-attributes,too-man
         return balance.NO_CLIENTS if self.probes.get(entry.name) is False \
             else balance.TAKES_CLIENTS
 
+    def balance_holding(self) -> set[int]:
+        """Service ids whose VIP this node holds: as owner (unless it yielded to its
+        standby in this epoch), or as the standby that took it over."""
+        def marked(marks: dict[int, int], service_id: int) -> bool:
+            return service_id in marks and marks[service_id] == self.balance_epoch.get(service_id)
+
+        return {service_id for service_id, owner in self.balance_owners.items()
+                if (owner == self.node_id and not marked(self.balance_yielded, service_id))
+                or marked(self.balance_takeover, service_id)}
+
     async def poll_balance(self) -> None:
-        """The owner asks the other hosts of each service it balances."""
+        """The holder asks the other hosts of each service it balances."""
         asks = []
-        for service_id, node_id in self.balance_owners.items():
-            entry = self.signed.catalog().get(service_id)
-            if node_id != self.node_id or entry is None:
+        catalog = self.signed.catalog()
+        for service_id in self.balance_holding():
+            entry = catalog.get(service_id)
+            if entry is None:
                 continue
             for host in self.service_hosts(entry.name):
                 if host != self.node_id:
@@ -1556,9 +1637,12 @@ class Node(NcpHandlers):  # pylint: disable=too-many-instance-attributes,too-man
         return cached[1]
 
     def balance_plans(self) -> list[Plan]:
-        """The VIPs this node holds as owner, each with the instances taking clients."""
+        """The VIPs this node holds, each with the instances taking clients, in
+        node id order: every holder lists them alike, so that the hash sends a
+        connection to the same instance after a failover. With direct return,
+        each instance is its node's address (the frame goes there as it is)."""
         plans: list[Plan] = []
-        mine = {s for s, owner in self.balance_owners.items() if owner == self.node_id}
+        mine = self.balance_holding()
         if not mine or self.state != State.ACTIVE:
             return plans
         catalog = self.signed.catalog()
@@ -1568,23 +1652,47 @@ class Node(NcpHandlers):  # pylint: disable=too-many-instance-attributes,too-man
             spec = specs.get(entry.name) if entry is not None else None
             if spec is None or spec.balance is None or spec.expose is None:
                 continue
-            backends = []
-            if self.balance_answer(service_id) == balance.TAKES_CLIENTS:
-                backends.append((entry.vip, spec.expose.port))  # its own instance, directly
+            direct = spec.balance.mode == "dr"
+            backends, nodes = [], []
             for host in self.service_hosts(entry.name):
-                if host == self.node_id or self.balance_status.get(
-                        (service_id, host)) != balance.TAKES_CLIENTS:
+                if host == self.node_id:
+                    if self.balance_answer(service_id) == balance.TAKES_CLIENTS:
+                        backends.append((self.settings.address, spec.balance.port) if direct
+                                        else (entry.vip, spec.expose.port))  # its own
+                        nodes.append(host)
+                    continue
+                if self.balance_status.get((service_id, host)) != balance.TAKES_CLIENTS:
                     continue
                 record = self.tables.nodes.by_id(host)
                 if record is not None:
-                    backends.append((record.record.address, public_port(service_id)))
+                    backends.append((record.record.address, spec.balance.port if direct
+                                     else public_port(service_id)))
+                    nodes.append(host)
             plans.append(Plan(spec.name, spec.balance.vip, self.balance_interface(),
                               spec.balance.vlan, spec.balance.port, spec.expose.protocol,
-                              tuple(backends), entry.vip))
+                              tuple(backends), entry.vip, tuple(nodes), spec.balance.mode,
+                              self.settings.address))
         return plans
 
+    def balance_served(self) -> list[Served]:
+        """Direct-return VIPs of the services this node runs: VIP:port reaches its
+        instance, whichever holder sent the frame (holder or not)."""
+        if self.state != State.ACTIVE:
+            return []
+        catalog = self.signed.catalog()
+        served = []
+        for service_id, spec in self.balanced_services().items():
+            entry = catalog.get(service_id)
+            if entry is None or service_id not in self.hosted or spec.balance is None \
+                    or spec.balance.mode != "dr" or spec.expose is None:
+                continue
+            served.append(Served(spec.name, spec.balance.address, spec.balance.port,
+                                 spec.expose.protocol, entry.vip, spec.expose.port,
+                                 spec.expose.allow))
+        return served
+
     def refresh_balance(self) -> None:
-        self.balancer.update(self.balance_plans())
+        self.balancer.update(self.balance_plans(), self.balance_served())
 
     def _save_balance(self, held: list[dict]) -> None:
         self.state_dir.write_json(held, "balance.json")
@@ -1592,9 +1700,163 @@ class Node(NcpHandlers):  # pylint: disable=too-many-instance-attributes,too-man
     async def _balance_loop(self) -> None:
         while True:
             await asyncio.sleep(2)
-            if any(n == self.node_id for n in self.balance_owners.values()):
+            if self.balance_holding():
                 await self.poll_balance()
             self.refresh_balance()
+            for service_id, epoch in list(self.balance_takeover.items()):
+                if self.balance_epoch.get(service_id) == epoch:
+                    self._soon(self.ratify_takeover(service_id, epoch))  # not ratified yet
+
+    # -- the native standby: advertisements and takeover --------------------------------
+
+    @property
+    def advert_interval(self) -> float:
+        return max(self.settings.balance_advert_ms, 20) / 1000
+
+    async def _start_adverts(self) -> None:
+        loop = asyncio.get_running_loop()
+        node = self
+
+        class _Adverts(asyncio.DatagramProtocol):
+            def datagram_received(self, data: bytes, addr) -> None:  # type: ignore[override]
+                node.on_advert(data, addr[0])
+
+        try:
+            self._adverts, _ = await loop.create_datagram_endpoint(
+                _Adverts, local_addr=(self.settings.bind_address,
+                                      self.settings.balance_advert_port))
+        except OSError as exc:
+            self._adverts = None
+            self.event(f"Balance advertisements: UDP {self.settings.balance_advert_port} "
+                       f"unavailable ({exc}); a balance VIP fails over through the master "
+                       "only", logging.ERROR)
+
+    def _send_advert(self, node_id: str, data: bytes) -> None:
+        entry = self.tables.nodes.by_id(node_id)
+        if self._adverts is not None and entry is not None:
+            self._adverts.sendto(data, (entry.record.address, self.settings.balance_advert_port))
+
+    async def _advert_loop(self) -> None:
+        while True:
+            await asyncio.sleep(self.advert_interval)
+            self.tick_adverts()
+
+    def tick_adverts(self, now: float | None = None) -> None:
+        """The holder advertises each VIP to the other of the pair; a standby that
+        heard its owner and then misses MISSED advertisements takes the VIP over."""
+        now = time.monotonic() if now is None else now
+        held = {p.service: p for p in self.balancer.plans}
+        catalog = self.signed.catalog()
+        for service_id in sorted(self.balance_holding()):
+            entry = catalog.get(service_id)
+            plan = held.get(entry.name) if entry is not None else None
+            epoch = self.balance_epoch.get(service_id)
+            if plan is None or epoch is None:
+                continue
+            if self.balance_owners.get(service_id) == self.node_id:
+                kind, peer = balance.HELD, self.balance_standby.get(service_id)
+            else:
+                kind, peer = balance.TAKEOVER, self.balance_owners.get(service_id)
+            if peer and peer != self.node_id:
+                self._send_advert(peer, balance.advert(kind, service_id, epoch, self.node_id,
+                                                       plan.nodes, self.identity.signing))
+        limit = balance.MISSED * self.advert_interval
+        for service_id, standby in sorted(self.balance_standby.items()):
+            epoch = self.balance_epoch.get(service_id)
+            heard = self.balance_heard.get(service_id)
+            if standby != self.node_id or epoch is None or heard is None or heard[0] != epoch \
+                    or self.balance_takeover.get(service_id) == epoch \
+                    or now - heard[1] <= limit:
+                continue
+            if self.state == State.ACTIVE and service_id in self.hosted:
+                self.take_vip_over(service_id, epoch)
+
+    def on_advert(self, data: bytes, ip: str) -> None:
+        """An advertisement from the other of a pair: signed by the node it names,
+        from that node's address, fresh, newer than the last, of the current epoch."""
+        try:
+            ad, body, signature = balance.Advert.decode(data)
+        except (WireError, ValueError):
+            return
+        entry = self.tables.nodes.by_id(ad.sender)
+        if entry is None or entry.record.address != ip or \
+                not balance.Advert.valid(entry.key, body, signature) or \
+                abs(ad.timestamp - now_ms()) > self.settings.freshness_s * 1000:
+            return
+        seen = (ad.service, ad.sender)
+        if ad.timestamp <= self.balance_seen.get(seen, 0):
+            return  # replayed
+        self.balance_seen[seen] = ad.timestamp
+        epoch = self.balance_epoch.get(ad.service)
+        if epoch is None or ad.epoch != epoch:
+            return  # a decision of the master this node does not have, or an old one
+        owner, standby = self.balance_owners.get(ad.service), self.balance_standby.get(ad.service)
+        if ad.kind == balance.HELD and ad.sender == owner and standby == self.node_id:
+            if ad.service not in self.balance_heard:
+                self.event(f"Standby of the balance VIP of service {ad.service:03x}: "
+                           f"{owner} is heard")
+            self.balance_heard[ad.service] = (epoch, time.monotonic())
+            self.balance_advert_nodes[ad.service] = ad.nodes
+        elif ad.kind == balance.TAKEOVER and ad.sender == standby and owner == self.node_id \
+                and self.balance_yielded.get(ad.service) != epoch:
+            self.balance_yielded[ad.service] = epoch
+            self.event(f"Balance VIP of service {ad.service:03x}: {standby} took it over, "
+                       "released here", logging.WARNING)
+            self.refresh_balance()
+
+    def take_vip_over(self, service_id: int, epoch: int) -> None:
+        """The standby holds the VIP at once and spreads the connections over the
+        instances the owner last advertised, then tells the owner and the master."""
+        owner = self.balance_owners.get(service_id, "")
+        self.balance_takeover[service_id] = epoch
+        for node_id in self.balance_advert_nodes.get(service_id, ()):
+            if node_id != self.node_id:
+                self.balance_status[(service_id, node_id)] = balance.TAKES_CLIENTS
+        missed = int(balance.MISSED * self.settings.balance_advert_ms)
+        self.event(f"Balance VIP of service {service_id:03x} taken over from {owner}: "
+                   f"silent for over {missed} ms", logging.WARNING)
+        self.refresh_balance()
+        self.tick_adverts()  # the owner, if it is still there, yields at once
+        self._soon(self.ratify_takeover(service_id, epoch))
+        self._soon(self.poll_balance())
+
+    async def ratify_takeover(self, service_id: int, epoch: int) -> bool:
+        """Balance_takeover (0x001A) to the master: it makes this node the owner of
+        the next epoch. Asked again by the balance loop until it is done."""
+        body = Writer().u16(service_id).u64(epoch).bytes()
+        raft = self.raft
+        if raft is not None and raft.is_leader:
+            return await self.accept_takeover(self.node_id, service_id, epoch)
+        leader = raft.leader if raft is not None and raft.leader else self.balance_master
+        voters = list(raft.voters if raft else {}) + list(self.known_voters)
+        for target in dict.fromkeys([leader, *voters]):
+            if not target or target == self.node_id:
+                continue
+            try:
+                if Reader(await self.call(target, Command.BALANCE_TAKEOVER, body,
+                                          attempts=1)).boolean():
+                    return True
+            except (NcpTimeout, NcpRemoteError, WireError, OSError, ValueError):
+                continue
+        return False
+
+    async def accept_takeover(self, node_id: str, service_id: int, epoch: int) -> bool:
+        """The master's side: *node_id*, the standby of this epoch, now serving,
+        becomes the owner."""
+        raft = self.raft
+        if raft is None or not raft.is_leader:
+            return False
+        state = raft.state
+        if state.standby.get(service_id) != node_id or state.epoch.get(service_id) != epoch \
+                or not self._serving(node_id):
+            return False
+        if not await raft.propose([balance_record(raft.term, service_id, node_id)], 5):
+            return False
+        self.event(f"{node_id} holds the balance VIP of service {service_id:03x}: its "
+                   "takeover is ratified", logging.WARNING)
+        self._sync_balance()
+        self._soon(self.announce_balance())
+        return True
 
     async def elect_operators(self, inactive_since: dict[tuple[int, str], float]) -> bool:
         """The master's side [ARCH 12.4]; at most one change per call, True when made.

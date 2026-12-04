@@ -96,6 +96,8 @@ register({
     "ncp.object.version": "Version",
     "ncp.term": "Term",
     "ncp.role": "Role",
+    "ncp.epoch": "Epoch",
+    "ncp.standby": "Standby",
     "ncp.operate.flags": "Operate flags",
     "ncp.operate.session": "Console session",
     "ncp.operate.json": "Console exchange",
@@ -528,6 +530,25 @@ def _req_balance(cursor: _Cursor, item: Item) -> str:
     return f"term={term} master={master} owners={count}"
 
 
+def _req_balance_standby(cursor: _Cursor, item: Item) -> str:
+    """Send_balance_standby (extension): term, master, (service id, owner, epoch, standby)*."""
+    term, _ = cursor.add_int(item, "ncp.term", 8)
+    master = cursor.add_ident(item, "ncp.node_id")[0]
+    count = int.from_bytes(cursor.take(2)[1], "big")
+    for _ in range(min(count, 256)):
+        cursor.add_int(item, "ncp.service", 2, fmt=lambda v: f"{v:03x}")
+        cursor.add_ident(item, "ncp.node_id")
+        cursor.add_int(item, "ncp.epoch", 8)
+        cursor.add_bytes(item, "ncp.standby", 26)
+    return f"term={term} master={master} owners={count}"
+
+
+def _req_balance_takeover(cursor: _Cursor, item: Item) -> str:
+    service, _ = cursor.add_int(item, "ncp.service", 2, fmt=lambda v: f"{v:03x}")
+    epoch, _ = cursor.add_int(item, "ncp.epoch", 8)
+    return f"service {service:03x} epoch {epoch}"
+
+
 def _req_balance_status(cursor: _Cursor, item: Item) -> str:
     service, _ = cursor.add_int(item, "ncp.service", 2, fmt=lambda v: f"{v:03x}")
     return f"service {service:03x}"
@@ -567,6 +588,8 @@ _REQUESTS: dict[int, Callable[[_Cursor, Item], str]] = {
     Command.SEND_OPERATORS: _req_operators,
     Command.SEND_BALANCE: _req_balance,
     Command.BALANCE_STATUS: _req_balance_status,
+    Command.SEND_BALANCE_STANDBY: _req_balance_standby,
+    Command.BALANCE_TAKEOVER: _req_balance_takeover,
 }
 
 

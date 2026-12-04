@@ -15,14 +15,45 @@ The owner, and only it:
 - announces it with gratuitous ARP, so that the switch and the clients move
   to it at once after a failover;
 - spreads the new connections over the instances that take clients (Active,
-  hosting, probe passing: asked with Balance_status) in turn, in the kernel:
-  nftables table ``ip usmd_balance``, DNAT to each instance's exposed port
-  (60000 + id; its own instance directly), with address substitution (SNAT,
-  masquerade) so that the answers come back through it.
+  hosting, probe passing: asked with Balance_status), in the kernel: nftables
+  table ``ip usmd_balance``, DNAT to each instance's exposed port (60000 + id;
+  its own instance directly), with address substitution so that the answers
+  come back through it.
 
-The instance sees the owner's address, not the client's (substitution); the
-direct-return mode, which keeps it, comes later. Linux only, with ``ip``,
-``nft``, CAP_NET_ADMIN and CAP_NET_RAW (scripts/install.sh gives both).
+Redundancy without a cut (the native standby): the master also elects a
+standby among the other hosts (``BALANCE_STANDBY``). The holder sends it a
+signed advertisement every ``balance-advert-interval`` (200 ms) on UDP 5223;
+the standby, once it has heard one, takes the VIP over by itself after three
+missed (gratuitous ARP, no Raft round), tells the holder (which yields) and
+asks the master to ratify (Balance_takeover), which makes it the owner of the
+next epoch. Connections in progress survive: the instance is chosen by a hash
+of the client's address and port (the same on every holder, the instances
+listed in node id order), and the address substituted is the VIP itself (on
+the physical interface; in a VLAN the holder's own address, masquerade), so
+that the new holder rebuilds the same translation for a connection it picks
+up in the middle, and the instance sees the same peer.
+
+The instance sees the substituted address, not the client's; and a
+connection served by the instance of the old or of the new holder is cut at
+a failover (the instance sees another pair of addresses).
+
+Direct return (``mode: dr``) keeps every connection whose instance survives,
+and the client's address. The holder does not translate: at the entrance of
+its interface (nftables, family netdev, table ``usmd_balance_dr``) it sends
+each frame to the node of the instance as it is (``fwd ip to``), or lets it
+up when that instance is its own. The instance is chosen in a table of
+BUCKETS buckets, by a hash of the client's address and port; each bucket goes
+to the node that wins the rendezvous hash of (bucket, node id) among the nodes
+whose instance takes clients: the same table on every holder, without state,
+and a node that leaves moves only its own buckets. Every node running the
+service, the holder included, translates VIP:port to its instance (DNAT in
+``ip usmd_balance``, its own connection tracking), so that the instance sees
+the client and the same pair of addresses whichever holder forwarded the
+frame; it answers the client directly, from the VIP. A node that joins takes
+its share of buckets: the connections in them are cut.
+
+Linux only, with ``ip``, ``nft``, CAP_NET_ADMIN and CAP_NET_RAW
+(scripts/install.sh gives both), and module nft_fwd_netdev for direct return.
 """
 
 from __future__ import annotations
@@ -33,13 +64,20 @@ import socket
 import struct
 import subprocess
 import sys
+import hashlib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
+from usmd_rdsh.node.crypto import SigningKey, is_valid
+from usmd_rdsh.node.wire import Reader, WireError, Writer, now_ms
+
 log = logging.getLogger("usmd_rdsh.balance")
 
 TABLE = "usmd_balance"
+DR_TABLE = "usmd_balance_dr"  # family netdev
+#: Buckets of the direct-return table: a node leaving moves only its own.
+BUCKETS = 256
 #: Before the exposure table (-100): a public port equal to 60000 + id still
 #: reaches the balance, not the owner's own instance.
 PRIORITY = -101
@@ -47,6 +85,15 @@ IFNAMSIZ = 15
 
 #: Balance_status answers (NCP 0x0018).
 NOT_HOSTED, NO_CLIENTS, TAKES_CLIENTS = 0, 1, 2
+
+#: Same seed on every holder: a connection maps to the same instance after a failover.
+HASH_SEED = 0x55534D44
+ADVERT_PORT = 5223
+ADVERT_VERSION = 1
+HELD, TAKEOVER = 0, 1  # advertisement kinds
+#: Missed advertisements before the standby takes the VIP over.
+MISSED = 3
+MAX_ADVERT_BACKENDS = 40
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,6 +108,9 @@ class Plan:  # pylint: disable=too-many-instance-attributes
     protocol: str
     backends: tuple[tuple[str, int], ...] = ()  # (address, port), in turn
     local: str = ""  # address of the owner's own instance (its SP VIP)
+    nodes: tuple[str, ...] = ()  # node of each backend, in the same order (node id order)
+    mode: str = "snat"
+    me: str = ""  # with dr: this node's own address, whose buckets go up locally
 
     @property
     def address(self) -> str:
@@ -68,46 +118,189 @@ class Plan:  # pylint: disable=too-many-instance-attributes
 
     @property
     def forwards(self) -> bool:
-        """Connections leave for other nodes: the interface must forward."""
-        return any(a != self.local for a, _ in self.backends)
+        """Connections leave for other nodes: the interface must forward
+        (with dr the frames leave at the entrance, the IP stack never sees them)."""
+        return self.mode != "dr" and any(a != self.local for a, _ in self.backends)
 
     @property
     def device(self) -> str:
         return f"{self.interface}.{self.vlan}" if self.vlan else self.interface
 
     def dnat(self) -> str:
-        """The rule spreading new connections, "" while no instance takes clients."""
-        if not self.backends:
+        """With snat, the rule spreading new connections, "" while no instance
+        takes clients (or with dr: :meth:`forward` does it):
+        by a hash of the client's address and port, so that another holder sends
+        a connection it picks up in the middle to the same instance."""
+        if not self.backends or self.mode == "dr":
             return ""
         targets = ", ".join(f"{i} : {a} . {p}" for i, (a, p) in enumerate(self.backends))
         return (f"ip daddr {self.address} {self.protocol} dport {self.port} dnat ip to "
-                f"numgen inc mod {len(self.backends)} map {{ {targets} }}")
+                f"jhash ip saddr . {self.protocol} sport mod {len(self.backends)} "
+                f"seed 0x{HASH_SEED:08x} map {{ {targets} }}")
+
+    def substitution(self) -> str:
+        """The VIP itself on the physical interface, the same on every holder, so
+        that the instance keeps its peer after a failover; in a VLAN the holder's
+        address (the instances may not reach the VLAN directly)."""
+        return "masquerade" if self.vlan else f"snat ip to {self.address}"
 
 
-def ruleset(plans: list[Plan]) -> str:
+@dataclass(frozen=True, slots=True)
+class Served:  # pylint: disable=too-many-instance-attributes
+    """A direct-return VIP whose service this node runs: VIP:port reaches its
+    instance (holder or not), the client's address kept."""
+
+    service: str
+    address: str  # the VIP, without prefix
+    port: int
+    protocol: str
+    instance: str  # the instance's address (the service's SP VIP)
+    instance_port: int
+    allow: tuple[str, ...] = ()
+
+    def rule(self) -> str:
+        sources = f"ip saddr {{ {', '.join(self.allow)} }} " if self.allow else ""
+        return (f"{sources}ip daddr {self.address} {self.protocol} dport {self.port} "
+                f"dnat ip to {self.instance}:{self.instance_port} comment \"{self.service}\"")
+
+
+def ruleset(plans: list[Plan], served: list[Served] | None = None) -> str:
     """The ``nft -f`` text that replaces the table at once (none: removes it)."""
     lines = [f"table ip {TABLE}", f"delete table ip {TABLE}"]
     rules = [(p, p.dnat()) for p in sorted(plans, key=lambda p: p.address)]
     rules = [(p, r) for p, r in rules if r]
-    if rules:
+    local = [f"\t\t{s.rule()}" for s in sorted(served or [], key=lambda s: s.address)]
+    if rules or local:
         body = [f"\t\t{rule} comment \"{plan.service}\"" for plan, rule in rules]
         lines += [f"table ip {TABLE} {{",
                   "\tchain prerouting {",
                   f"\t\ttype nat hook prerouting priority {PRIORITY}; policy accept;",
-                  *body,
-                  "\t}",
-                  "\tchain output {",  # connections opened on the owner itself
-                  f"\t\ttype nat hook output priority {PRIORITY}; policy accept;",
-                  *body,
-                  "\t}",
-                  # Address substitution: the instance answers the owner.
-                  "\tchain postrouting {",
-                  "\t\ttype nat hook postrouting priority 100; policy accept;",
-                  *[f"\t\tct original ip daddr {plan.address} masquerade "
-                    f"comment \"{plan.service}\"" for plan, _ in rules],
-                  "\t}",
-                  "}"]
+                  *body, *local,
+                  "\t}"]
+        if rules:
+            lines += ["\tchain output {",  # connections opened on the owner itself
+                      f"\t\ttype nat hook output priority {PRIORITY}; policy accept;",
+                      *body,
+                      "\t}",
+                      # Address substitution: the instance answers the owner.
+                      "\tchain postrouting {",
+                      "\t\ttype nat hook postrouting priority 100; policy accept;",
+                      *[f"\t\tct original ip daddr {plan.address} {plan.substitution()} "
+                        f"comment \"{plan.service}\"" for plan, _ in rules],
+                      "\t}"]
+        lines.append("}")
     return "\n".join(lines) + "\n"
+
+
+def buckets(nodes: tuple[str, ...]) -> list[int]:
+    """Bucket -> index in *nodes*: the node winning the rendezvous hash of
+    (bucket, node id). Order-free, and a node leaving moves only its buckets."""
+    if not nodes:
+        return []
+    return [max(range(len(nodes)), key=lambda i: hashlib.blake2b(
+        f"{bucket}/{nodes[i]}".encode("ascii"), digest_size=8).digest())
+        for bucket in range(BUCKETS)]
+
+
+def dr_ruleset(plans: list[Plan]) -> str:
+    """The netdev table of the direct-return VIPs this node holds: one ingress
+    chain per interface, each frame for VIP:port sent as it is to the node of
+    its bucket, or let up when that node is this one."""
+    lines = [f"table netdev {DR_TABLE}", f"delete table netdev {DR_TABLE}"]
+    held = [p for p in sorted(plans, key=lambda p: p.address)
+            if p.mode == "dr" and p.backends and len(p.backends) == len(p.nodes)]
+    if not held:
+        return "\n".join(lines) + "\n"
+    lines.append(f"table netdev {DR_TABLE} {{")
+    rules: dict[str, list[str]] = {}
+    for number, plan in enumerate(held):
+        targets = {}
+        for index, (address, _) in enumerate(plan.backends):
+            if address == plan.me:
+                targets[index] = "accept"
+            else:
+                chain = f"to_{number}_{index}"
+                lines += [f"\tchain {chain} {{",
+                          f"\t\tfwd ip to {address} device \"{plan.interface}\"",
+                          "\t}"]
+                targets[index] = f"jump {chain}"
+        table = ", ".join(f"{b} : {targets[i]}" for b, i in enumerate(buckets(plan.nodes)))
+        rules.setdefault(plan.device, []).append(
+            f"\t\tip daddr {plan.address} {plan.protocol} dport {plan.port} "
+            f"jhash ip saddr . {plan.protocol} sport mod {BUCKETS} seed 0x{HASH_SEED:08x} "
+            f"vmap {{ {table} }} comment \"{plan.service}\"")
+    for device, body in sorted(rules.items()):
+        lines += [f"\tchain in_{device.replace('.', '_').replace('-', '_')} {{",
+                  f"\t\ttype filter hook ingress device \"{device}\" priority -100; "
+                  "policy accept;",
+                  *body,
+                  "\t}"]
+    lines.append("}")
+    return "\n".join(lines) + "\n"
+
+
+# -- advertisements: holder <-> standby ------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class Advert:
+    """One signed advertisement (UDP 5223)::
+
+        version (8) ‖ kind (8: 0 held, 1 takeover) ‖ service id (16) ‖ epoch (64)
+        ‖ sender (Identifiant) ‖ timestamp (64, ms) ‖ count (8) ‖ Identifiant*
+        ‖ Ed25519 signature (64) of all that precedes
+
+    The nodes listed are those whose instance takes clients, in node id order:
+    a standby taking over spreads the connections at once as the holder did.
+    """
+
+    kind: int
+    service: int
+    epoch: int
+    sender: str
+    timestamp: int
+    nodes: tuple[str, ...] = ()
+
+    def body(self) -> bytes:
+        out = (Writer().u8(ADVERT_VERSION).u8(self.kind).u16(self.service).u64(self.epoch)
+               .ident(self.sender).u64(self.timestamp).u8(len(self.nodes)))
+        for node_id in self.nodes:
+            out.ident(node_id)
+        return out.bytes()
+
+    def sign(self, key: SigningKey) -> bytes:
+        if len(self.nodes) > MAX_ADVERT_BACKENDS:
+            raise ValueError(f"at most {MAX_ADVERT_BACKENDS} instances in an advertisement")
+        body = self.body()
+        return body + key.sign(body)
+
+    @classmethod
+    def decode(cls, datagram: bytes) -> tuple[Advert, bytes, bytes]:
+        """(advertisement, signed part, signature); the signature is checked by
+        the caller, which knows the sender's key."""
+        if len(datagram) < 64:
+            raise WireError("advertisement too short")
+        body, signature = datagram[:-64], datagram[-64:]
+        reader = Reader(body)
+        if reader.u8() != ADVERT_VERSION:
+            raise WireError("unknown advertisement version")
+        kind, service, epoch = reader.u8(), reader.u16(), reader.u64()
+        sender, timestamp = reader.ident(), reader.u64()
+        count = reader.u8()
+        if kind not in (HELD, TAKEOVER) or count > MAX_ADVERT_BACKENDS:
+            raise WireError("malformed advertisement")
+        nodes = tuple(reader.ident() for _ in range(count))
+        reader.end()
+        return cls(kind, service, epoch, sender, timestamp, nodes), body, signature
+
+    @staticmethod
+    def valid(public: bytes, body: bytes, signature: bytes) -> bool:
+        return is_valid(public, signature, body)
+
+
+def advert(kind: int, service: int, epoch: int, sender: str,  # pylint: disable=too-many-arguments
+           nodes: tuple[str, ...], key: SigningKey) -> bytes:
+    return Advert(kind, service, epoch, sender, now_ms(), nodes).sign(key)
 
 
 def _run(argv: list[str], text: str | None = None) -> str:
@@ -180,6 +373,8 @@ class BalanceHost:
     _held: dict[str, _Held] = field(default_factory=dict)  # VIP address -> held
     _forwarding: dict[str, str] = field(default_factory=dict)  # device -> value before
     _applied: str | None = None
+    _direct: bool = False  # the netdev table of direct return was applied
+    served: list[Served] = field(default_factory=list)
     #: Called with :meth:`held` when it changed, to find them again after a crash.
     on_change: Callable[[list[dict]], None] | None = None
 
@@ -191,13 +386,15 @@ class BalanceHost:
         else:
             self.available = True
 
-    def update(self, plans: list[Plan]) -> None:
-        """Hold exactly *plans*: VIPs added or removed, the table replaced."""
+    def update(self, plans: list[Plan], served: list[Served] | None = None) -> None:
+        """Hold exactly *plans* and reach this node's instance for *served*
+        (direct return): VIPs added or removed, the tables replaced."""
         self.plans = sorted(plans, key=lambda p: p.address)
-        if not plans and not self._held and self._applied is None:
+        self.served = sorted(served or [], key=lambda s: s.address)
+        if not plans and not self.served and not self._held and self._applied is None:
             return  # nothing held, nothing ever applied: the host is left alone
         if not self.available:
-            if plans and not self.error:
+            if (plans or self.served) and not self.error:
                 self.error = "ip or nft is not available: no balance VIP is held"
                 log.error("[BALANCE] %s", self.error)
             return
@@ -217,13 +414,17 @@ class BalanceHost:
             if held is not None:
                 self._held[address] = held
         errors += self._forward({p.device for p in self.plans if p.forwards})
-        text = ruleset([h.plan for h in self._held.values()])
+        held_plans = [h.plan for h in self._held.values()]
+        text = ruleset(held_plans, self.served)
+        if any(p.mode == "dr" for p in held_plans) or self._direct:
+            text += dr_ruleset(held_plans)  # in the same transaction
         if text != self._applied:
             problem = self.system.run(["nft", "-f", "-"], text)
             if problem:
                 errors.append(f"nftables refused the rules: {problem}")
             else:
                 self._applied = text
+                self._direct = any(p.mode == "dr" for p in held_plans)
                 for held in self._held.values():
                     plan = held.plan
                     log.info("[BALANCE] %s at %s:%d/%s -> %s", plan.service, plan.address,

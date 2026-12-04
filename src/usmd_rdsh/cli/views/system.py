@@ -119,6 +119,9 @@ class ServiceHostConfig(BaseModel):
     volumes: list[str] = Field([], description="Volumes the services use (disk rate)")
     balance_interface: str = Field(
         "", description="Physical interface of the balance VIPs (default: the node address's)")
+    balance_advert_interval: int = Field(
+        200, ge=50, le=5000,
+        description="Balance VIP advertisements to the standby, ms (takeover after 3 missed)")
 
     @field_validator("balance_interface")
     @classmethod
@@ -146,6 +149,7 @@ class ServiceHostView(ConfigNode):
             node.runner.run_as = config.run_as or None
             node.load.volumes = list(config.volumes) or ["/"]
             node.settings.balance_interface = config.balance_interface
+            node.settings.balance_advert_ms = config.balance_advert_interval
 
 
 @view("system web-interface", model=WebInterfaceConfig, **NODE_ACCESS)

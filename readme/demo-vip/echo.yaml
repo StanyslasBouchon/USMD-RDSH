@@ -1,0 +1,18 @@
+# Service file of "echo" (config service / edit echo / service-file).
+# Attach with it (files): echo.py.
+# vip: a free address of the nodes' physical network, outside the DHCP range.
+name: echo
+type: static
+expose: {port: 7000, protocol: tcp}
+balance: {vip: 172.20.63.240/20, port: 7000, vlan: 0, mode: dr}
+build:
+  - command: 'setsid nohup python3 "$USMD_FILES_DIR/echo.py" 7000 "$USMD_NODE_ADDRESS" >>"$USMD_DATA_DIR/echo.log" 2>&1 & echo $! >"$USMD_DATA_DIR/echo.pid"'
+check_health:
+  - command: 'kill -0 "$(cat "$USMD_DATA_DIR/echo.pid")"'
+unbuild:
+  - command: 'kill "$(cat "$USMD_DATA_DIR/echo.pid")" 2>/dev/null; rm -f "$USMD_DATA_DIR/echo.pid"; true'
+update:
+  - action: unbuild
+  - action: build
+emergency:
+  - action: unbuild
