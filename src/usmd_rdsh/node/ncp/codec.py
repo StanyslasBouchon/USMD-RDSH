@@ -49,6 +49,7 @@ class Command(IntEnum):
     BALANCE_STATUS = 0x0018  # extension: owner -> instance, does it take clients
     SEND_BALANCE_STANDBY = 0x0019  # extension: owners, standbys and epochs, master -> nodes
     BALANCE_TAKEOVER = 0x001A  # extension: standby -> master, it holds the VIP now
+    RENEW_ENDORSEMENT = 0x001B  # extension (EXPO-33): endorsed node -> endorser, fresh packet
 
 
 class MessageType(IntEnum):
