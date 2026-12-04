@@ -1367,7 +1367,9 @@ class Node(NcpHandlers):  # pylint: disable=too-many-instance-attributes,too-man
             self.publish_record()
 
     async def _raft_send(self, voter: str, command: int, body: bytes) -> bytes:
-        return await self.call(voter, Command(command), body)
+        # One transmission: Raft repeats on its own at each heartbeat or
+        # election, and a dead voter must not hold a round for 14 s.
+        return await self.call(voter, Command(command), body, attempts=1)
 
     async def request_management_ids(self, attempts: int = 3) -> None:
         """Ask the master for an id per service of our areas [11.4, NCP 6.15].
@@ -1563,13 +1565,15 @@ class Node(NcpHandlers):  # pylint: disable=too-many-instance-attributes,too-man
         wanted = self.balanced_services()
         catalog = self.signed.catalog()
         for service_id in sorted(raft.state.balance):
-            if service_id not in wanted:
+            if service_id not in wanted and not raft.balance_pending(service_id):
                 name = catalog[service_id].name if service_id in catalog else f"{service_id:03x}"
                 if await raft.propose([balance_record(raft.term, service_id, None)], 5):
                     self.event(f"Balance VIP of {name} released: no longer declared",
                                logging.WARNING)
                 return True
         for service_id, spec in wanted.items():
+            if raft.balance_pending(service_id):
+                continue  # a decision already on its way
             owner = raft.state.balance.get(service_id)
             standby = raft.state.standby.get(service_id)
             hosts = self.service_hosts(spec.name)
@@ -1927,6 +1931,10 @@ class Node(NcpHandlers):  # pylint: disable=too-many-instance-attributes,too-man
         state = raft.state
         if state.standby.get(service_id) != node_id or state.epoch.get(service_id) != epoch \
                 or not self._serving(node_id):
+            return False
+        if raft.balance_pending(service_id):
+            # Already decided, not yet applied (the commit lags, as after a
+            # master's election): asked again, it would bump the epoch twice.
             return False
         if not await raft.propose([balance_record(raft.term, service_id, node_id)], 5):
             return False

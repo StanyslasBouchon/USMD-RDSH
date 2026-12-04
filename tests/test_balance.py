@@ -506,6 +506,24 @@ def test_the_master_ratifies_a_takeover(tmp_path):
     asyncio.run(scenario())
 
 
+def test_the_master_waits_for_a_balance_record_on_its_way(tmp_path):
+    """Seen on VMs: while the commit lagged after an election, the master
+    ratified the same takeover every 2 s, each time one more owner record and
+    one more epoch. A record of the service not yet applied holds any other."""
+    async def scenario():
+        node, _ = _master(tmp_path)
+        raft = node.raft
+        assert await raft.propose([balance_record(raft.term, 0x0D1, IDS[1]),
+                                   standby_record(raft.term, 0x0D1, node.node_id)], 5)
+        assert not raft.balance_pending(0x0D1)
+        raft.log.append(balance_record(raft.term, 0x0D1, node.node_id))  # not committed
+        assert raft.balance_pending(0x0D1) and not raft.balance_pending(0x0E2)
+        assert not await node.accept_takeover(node.node_id, 0x0D1, 1)
+        assert not await node.elect_balance()
+        assert raft.state.epoch == {0x0D1: 1}
+    asyncio.run(scenario())
+
+
 # -- direct return ------------------------------------------------------------------------
 
 

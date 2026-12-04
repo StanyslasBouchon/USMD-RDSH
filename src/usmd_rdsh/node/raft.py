@@ -193,6 +193,9 @@ class Raft:  # pylint: disable=too-many-instance-attributes
         self._next: dict[str, int] = {}
         self._match: dict[str, int] = {}
         self._commit_waiters: list[tuple[int, asyncio.Future]] = []
+        # One replication in flight per voter: a dead voter's timeout holds
+        # only its own, never the heartbeats of the others.
+        self._inflight: dict[str, asyncio.Task] = {}
         self._task: asyncio.Task | None = None
         self._lock = asyncio.Lock()
         self._load()
@@ -313,6 +316,9 @@ class Raft:  # pylint: disable=too-many-instance-attributes
             self._task = asyncio.get_running_loop().create_task(self._run())
 
     async def stop(self) -> None:
+        for task in self._inflight.values():
+            task.cancel()
+        self._inflight.clear()
         if self._task is not None:
             self._task.cancel()
             try:
@@ -350,16 +356,25 @@ class Raft:  # pylint: disable=too-many-instance-attributes
             self._become_leader()
             self._save()
             return True
-        if not await self._ballot(pre_vote=True, term=self.term + 1):
-            return False
+        before = self.term
+        if not await self._ballot(pre_vote=True, term=before + 1) or self.term != before:
+            return False  # a newer term came up meanwhile: no election in it
         self.term += 1
         self.voted_for = self.node_id
         self.role = "candidate"
         self._save()
-        if await self._ballot(pre_vote=False, term=self.term):
+        term = self.term
+        won = await self._ballot(pre_vote=False, term=term)
+        # A ballot waits for every voter, a dead one for its whole timeout:
+        # meanwhile this node may have voted in a newer term or followed a
+        # leader of this one. Its votes count only for the term it asked them
+        # in, and only while it is still a candidate; otherwise two leaders
+        # would share a term and write different records at the same index.
+        if won and self.role == "candidate" and self.term == term:
             self._become_leader()
             return True
-        self.role = "follower"
+        if self.role == "candidate" and self.term == term:
+            self.role = "follower"
         return False
 
     async def _ballot(self, *, pre_vote: bool, term: int) -> bool:
@@ -418,10 +433,36 @@ class Raft:  # pylint: disable=too-many-instance-attributes
     # -- replication [6.17, 6.18] ------------------------------------------------
 
     async def replicate(self) -> None:
-        others = [v for v in self.voters if v != self.node_id]
-        await asyncio.gather(*(self._replicate_to(v) for v in others), return_exceptions=True)
+        """One round to every other voter, without waiting for a slow one.
+
+        A voter whose previous round is still out (a dead node: an NCP request
+        gives up only after its retransmissions) is skipped; the others are
+        waited for at most a heartbeat. Each answer advances the commit when it
+        comes, so a majority commits as soon as it has answered.
+        """
         self._match[self.node_id] = self.last_index
+        started = []
+        for voter in self.voters:
+            if voter == self.node_id:
+                continue
+            task = self._inflight.get(voter)
+            if task is not None and not task.done():
+                continue
+            task = asyncio.ensure_future(self._replicate_round(voter))
+            self._inflight[voter] = task
+            started.append(task)
+        if started:
+            await asyncio.wait(started, timeout=self.heartbeat_s)
         self._advance_commit()
+
+    async def _replicate_round(self, voter: str) -> None:
+        try:
+            await self._replicate_to(voter)
+        except Exception:  # pylint: disable=broad-except
+            return  # unreachable or refused: the next heartbeat tries again
+        if self.is_leader:
+            self._match[self.node_id] = self.last_index
+            self._advance_commit()
 
     async def _replicate_to(self, voter: str) -> None:
         next_index = self._next.get(voter, self.last_index + 1)
@@ -634,6 +675,15 @@ class Raft:  # pylint: disable=too-many-instance-attributes
                 if reader.u16() == service:
                     taken.add(reader.u16())
         return taken
+
+    def balance_pending(self, service: int) -> bool:
+        """A balance record of *service* (owner, release, standby) is in the log
+        but not applied yet: a decision on it would rest on a state about to
+        change, so the master waits for it rather than propose another."""
+        kinds = (RecordType.BALANCE_OWNER, RecordType.BALANCE_RELEASE,
+                 RecordType.BALANCE_STANDBY, RecordType.BALANCE_STANDBY_RELEASE)
+        return any(record.type in kinds and Reader(record.data).u16() == service
+                   for record in self.log[max(0, self.applied - self.snapshot_index):])
 
     def free_id_for(self, service: int, extra_taken: set[int] | None = None) -> int | None:
         """Lowest free management id of *service*, or None when exhausted."""

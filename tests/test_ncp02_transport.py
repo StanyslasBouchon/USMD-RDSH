@@ -418,3 +418,70 @@ def test_reserved_ids_include_uncommitted_assignments(tmp_path):
     assert raft.free_id_for(0x0A1, {3, 4}) == 5
     assert raft.state.management_of(IDS[1], 0x0A1) == 1  # state untouched
     assert all(r.type != RecordType.RELEASE for r in raft.log)
+
+
+def test_raft_votes_count_only_in_the_term_they_were_asked_in(tmp_path):
+    """While its ballot waits (a dead voter's timeout), a candidate votes in a
+    newer term: the votes it then receives must not make it leader of that term,
+    which belongs to the other candidate (two leaders, divergent logs)."""
+    async def scenario():
+        cluster = Cluster(tmp_path)
+        try:
+            founder = await cluster.form()
+            for raft in cluster.nodes.values():
+                await raft.stop()
+            a, b, c = (cluster.nodes[i] for i in IDS[:3])
+            send = a._send
+
+            async def slow(dest, command, body):
+                answer = await send(dest, command, body)
+                if command == 0x0012 and not Reader(body).boolean():  # A's real vote
+                    # Meanwhile B asks for the next term; A grants it.
+                    b.term += 1
+                    b.voted_for, b.role = b.node_id, "candidate"
+                    vote = (Writer().boolean(False).u64(b.term).ident(b.node_id)
+                            .u64(b.last_index).u64(b.term_at(b.last_index)).bytes())
+                    a.last_leader_contact = -1e9
+                    assert Reader(a.handle_vote(vote, 0.0)).u64() == b.term
+                return answer
+
+            a._send = slow
+            for raft in (a, b, c):
+                raft.role, raft.last_leader_contact = "follower", -1e9
+            del founder
+            assert not await a.elect()
+            assert a.role == "follower" and a.voted_for == b.node_id
+            assert not a.is_leader
+        finally:
+            await cluster.stop()
+    asyncio.run(scenario())
+
+
+def test_raft_a_hanging_voter_holds_neither_heartbeats_nor_commits(tmp_path):
+    """Seen on VMs: a dead voter's NCP request takes 14 s to give up; when a
+    round waited for it, the live followers missed their heartbeats, elected
+    again and again, and the commit lagged for a minute."""
+    async def scenario():
+        cluster = Cluster(tmp_path)
+        try:
+            leader = await cluster.form()
+            dead = next(v for v in cluster.nodes if v != leader.node_id)
+            send = leader._send
+
+            async def hanging(dest, command, body):
+                if dest == dead:
+                    await asyncio.sleep(30)  # an NCP request to a dead node
+                return await send(dest, command, body)
+
+            leader._send = hanging
+            cluster.nodes[dead].election_s = (60.0, 61.0)  # it stays quiet
+            records = [assign_record(leader.term, _assignment(i)) for i in (1, 2)]
+            loop = asyncio.get_running_loop()
+            started = loop.time()
+            assert await leader.propose(records, timeout=3.0)
+            assert loop.time() - started < 1.0
+            await asyncio.sleep(1.0)  # heartbeats go on: nobody else stood
+            assert cluster.leaders() == [leader]
+        finally:
+            await cluster.stop()
+    asyncio.run(scenario())
