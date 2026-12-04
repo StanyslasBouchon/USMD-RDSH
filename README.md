@@ -18,6 +18,7 @@ USMD-RDSH is a distributed system for managing self-organizing nodes. Each node 
 - [Command-line options](#command-line-options)
 - [Node roles](#node-roles)
 - [Web dashboard](#web-dashboard)
+- [SNMP monitoring](#snmp-monitoring)
 - [Mutation service definitions (YAML)](#mutation-service-definitions-yaml)
 - [Tests](#tests)
 
@@ -349,6 +350,29 @@ When node A’s dashboard shows node B, it sends NCP **REQUEST_SNAPSHOT** (ID 9)
 - Change `web.password` before any production deployment.
 - In production, provide a TLS certificate from a trusted CA via `web.ssl_cert` and `web.ssl_key`.
 - The dashboard exposes internal data — restrict access to the admin network.
+
+---
+
+## SNMP monitoring
+
+Each node can run an SNMP agent (SNMPv1/v2c, read-only) serving the system group of MIB-II and **USMD-MIB**: node state, USD and master, reference load, protocols, members of the USD and the service catalogue with the holder of each balance VIP. The MIBs are in [`mibs/`](mibs/): `DEVLING-SMI` (PEN 66200, the USMD product line is arc 3) and `USMD-MIB` (`.1.3.6.1.4.1.66200.3.2`). A node reports `.1.3.6.1.4.1.66200.3.1.1` as its sysObjectID.
+
+```
+config system snmp
+  set community <secret>
+  set allowed-managers 10.0.0.0/24
+  set trap-receivers 10.0.0.9
+  set location rack-2
+  set status enable
+end
+show snmp
+```
+
+Traps (SNMPv2c): coldStart when the agent starts, then `usmdNodeStateChange`, `usmdMasterChange`, `usmdLoadStatusChange` and `usmdServiceVipOwnerChange`. Requests from outside `allowed-managers` or with another community get no answer. There is no SNMPv3: keep the agent on the admin network.
+
+```
+snmpwalk -v2c -c <secret> -m +USMD-MIB -M +./mibs <node-address> USMD-MIB::usmdMIB
+```
 
 ---
 

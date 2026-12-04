@@ -12,7 +12,7 @@
 Several virtual nodes at once: ``python -m usmd_rdsh.dev --nodes 3``.
 
 The web interface starts with the node when ``system web-interface`` has
-``status enable``.
+``status enable``, and the SNMP agent when ``system snmp`` has.
 """
 
 import argparse
@@ -37,6 +37,7 @@ from usmd_rdsh.cli import startup  # noqa: E402
 from usmd_rdsh.cli.store import STATE_ENV_VAR, ConfigStore, TokenStore, state_directory  # noqa: E402
 from nan_runtime.state import StateDirectory  # noqa: E402
 from usmd_rdsh.node.node import Node  # noqa: E402
+from usmd_rdsh.snmp.agent import SnmpAgent  # noqa: E402
 from usmd_rdsh.web.server import WebServer  # noqa: E402
 
 
@@ -108,6 +109,7 @@ async def _main(args: argparse.Namespace) -> None:
     consoles = None
     if not one_shot:
         RUNTIME.web = WebServer(factory)
+        RUNTIME.snmp = SnmpAgent()
         # Dev nodes share the machine: each listens in its own state directory.
         consoles = control.ControlServer(
             factory, state_directory().path("usmd.sock") if args.dev is not None else None)
@@ -132,6 +134,8 @@ async def _main(args: argparse.Namespace) -> None:
             await consoles.stop()
         if RUNTIME.web is not None:
             await RUNTIME.web.stop()
+        if RUNTIME.snmp is not None:
+            await RUNTIME.snmp.stop()
         if RUNTIME.node is not None and not one_shot:
             await RUNTIME.node.stop_services()
             await RUNTIME.node.stop()

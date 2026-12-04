@@ -7,6 +7,7 @@ Walked with ``config`` / ``set`` / ``unset`` / ``edit`` / ``next`` / ``end``::
         config logging           buffer, console and timestamp settings
         config capture           live capture of NNDP, NCP and SP frames
         config web-interface     management web interface and token API
+        config snmp              SNMP agent (v1/v2c, read-only, USMD-MIB) and traps
         config bootstrap         roles, creation token, contact node, EDB [ARCH 5.1]
         config trust-anchor      USC and USD public keys                  [ARCH 4.4]
     config usc                   USCN, public key, member USDs            [ARCH 9.1]

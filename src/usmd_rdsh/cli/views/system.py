@@ -1,4 +1,4 @@
-"""``config system``: hostname, logging, capture and the management web interface."""
+"""``config system``: hostname, logging, capture, the management web interface and SNMP."""
 
 import ipaddress
 from enum import StrEnum
@@ -163,3 +163,40 @@ class WebInterfaceView(ConfigNode):
             raise ValueError("set both username and password, or neither")
         if RUNTIME.web is not None:
             await RUNTIME.web.reconfigure(config)
+
+
+class SnmpConfig(BaseModel):
+    """The SNMP agent: SNMPv1/v2c, read-only, USMD-MIB (mibs/USMD-MIB)."""
+
+    status: bool = Field(False, description="Answer SNMP requests")
+    listen_address: IPv4 = Field("0.0.0.0", description="Address to bind")
+    port: Port = Field(161, description="UDP port")
+    community: Annotated[str, Secret] = Field(
+        "", description="Read-only community (required to enable)")
+    allowed_managers: list[str] = Field(
+        [], description="IPv4 addresses or prefixes allowed to poll (empty: any)")
+    contact: str = Field("", description="sysContact")
+    location: str = Field("", description="sysLocation")
+    trap_receivers: list[str] = Field(
+        [], description="Where SNMPv2c traps go: IPv4 or IPv4:port (162 by default)")
+    trap_community: Annotated[str, Secret] = Field(
+        "", description="Community of the traps (empty: the read community)")
+
+
+@view("system snmp", model=SnmpConfig, **NODE_ACCESS)
+class SnmpView(ConfigNode):
+    """SNMP agent (sysObjectID 1.3.6.1.4.1.66200.3.1.1) and its traps; disable with
+    'set status disable'."""
+
+    async def apply(self, config: SnmpConfig) -> None:
+        from usmd_rdsh.snmp.agent import (  # pylint: disable=import-outside-toplevel
+            parse_managers, parse_receivers)
+
+        if config.status and not config.community:
+            raise ValueError("set community before enabling the SNMP agent")
+        if config.community and len(config.community) > 255:
+            raise ValueError("a community is at most 255 characters")
+        parse_managers(config.allowed_managers)
+        parse_receivers(config.trap_receivers)
+        if RUNTIME.snmp is not None:
+            await RUNTIME.snmp.reconfigure(config)

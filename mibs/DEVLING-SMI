@@ -1,0 +1,97 @@
+DEVLING-SMI DEFINITIONS ::= BEGIN
+
+-- =========================================================================
+-- DEVLING-SMI: top-level registration anchor for DEVLING private enterprise
+-- objects (IANA Private Enterprise Number 66200).
+--
+-- This module declares only registration nodes (no leaf objects). It is the
+-- reusable anchor shared by every DEVLING product line. The DNO product line
+-- (STL switches) occupies arc 1 and defines its objects in DNO-MIB; the NAN
+-- product line occupies arc 2 and defines its own objects in NAN-MIB; the
+-- USMD product line (USMD-RDSH nodes) occupies arc 3 and defines its own
+-- objects in USMD-MIB.
+-- =========================================================================
+IMPORTS
+    MODULE-IDENTITY, OBJECT-IDENTITY, enterprises
+        FROM SNMPv2-SMI;
+
+devling MODULE-IDENTITY
+    LAST-UPDATED "202612040000Z"
+    ORGANIZATION "DEVLING"
+    CONTACT-INFO
+        "DEVLING
+         Email: support@devling.fr"
+    DESCRIPTION
+        "Top-level registration anchor for DEVLING private enterprise
+         objects, rooted at the IANA Private Enterprise Number 66200
+         assigned to DEVLING. Product lines register under their own arc
+         below this node; the DNO product line occupies arc 1, the NAN
+         product line arc 2 and the USMD product line arc 3. This module
+         intentionally declares no leaf objects: it is a stable, reusable
+         anchor for present and future DEVLING product MIBs."
+    REVISION "202612040000Z"
+    DESCRIPTION
+        "Added arc 3 for the USMD product line (USMD-RDSH nodes), with the
+         sysObjectID of a USMD node; its objects are defined in USMD-MIB."
+    REVISION "202611170000Z"
+    DESCRIPTION
+        "Named arc 1 as the DNO product line, registered by DNO-MIB."
+    REVISION "202608030000Z"
+    DESCRIPTION
+        "Initial version."
+    ::= { enterprises 66200 }
+
+-- Arc 1 (dno) is registered by the MODULE-IDENTITY of DNO-MIB, which ships
+-- with the STL switches; it is not declared here, so that no OID is assigned
+-- twice when both modules are loaded.
+
+nan OBJECT-IDENTITY
+    STATUS  current
+    DESCRIPTION
+        "Registration arc for the NAN product line (Network Aggregator, a
+         network management system). Objects specific to NAN are defined in
+         NAN-MIB under { nan 2 }."
+    ::= { devling 2 }
+
+nanProducts OBJECT-IDENTITY
+    STATUS  current
+    DESCRIPTION
+        "Sub-tree under which each NAN product/appliance type is assigned a
+         value suitable for use as sysObjectID (RFC 3418)."
+    ::= { nan 1 }
+
+nanAppliance OBJECT-IDENTITY
+    STATUS  current
+    DESCRIPTION
+        "The sysObjectID value advertised by a NAN appliance. An appliance
+         MUST report .1.3.6.1.4.1.66200.2.1.1 as its sysObjectID so that a
+         network management station (for example LibreNMS) can recognize it
+         natively without any manual OID configuration."
+    ::= { nanProducts 1 }
+
+usmd OBJECT-IDENTITY
+    STATUS  current
+    DESCRIPTION
+        "Registration arc for the USMD product line (USMD-RDSH, Unified
+         System Management Domain: nodes that elect a master, host services
+         and fail them over among themselves). Objects specific to USMD are
+         defined in USMD-MIB under { usmd 2 }."
+    ::= { devling 3 }
+
+usmdProducts OBJECT-IDENTITY
+    STATUS  current
+    DESCRIPTION
+        "Sub-tree under which each USMD product type is assigned a value
+         suitable for use as sysObjectID (RFC 3418)."
+    ::= { usmd 1 }
+
+usmdNode OBJECT-IDENTITY
+    STATUS  current
+    DESCRIPTION
+        "The sysObjectID value advertised by a USMD-RDSH node. A node MUST
+         report .1.3.6.1.4.1.66200.3.1.1 as its sysObjectID so that a
+         network management station (for example LibreNMS) can recognize it
+         natively without any manual OID configuration."
+    ::= { usmdProducts 1 }
+
+END

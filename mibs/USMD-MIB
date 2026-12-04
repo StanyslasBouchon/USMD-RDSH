@@ -1,0 +1,755 @@
+USMD-MIB DEFINITIONS ::= BEGIN
+
+-- =========================================================================
+-- USMD-MIB: private MIB exposing the state of a USMD-RDSH node (Unified
+-- System Management Domain). Rooted under { usmd 2 } (IANA PEN 66200,
+-- DEVLING), the USMD product line declared in DEVLING-SMI.
+--
+-- Served by the SNMP agent built into the node (config system snmp). A node
+-- advertises usmdNode (.1.3.6.1.4.1.66200.3.1.1) as its sysObjectID.
+--
+-- Every object is read-only: the agent refuses SET. Rates are carried in
+-- per mille (0 to 1000), the unit the drafts use [ARCH 6.1].
+--
+-- Table indexing rule (frozen for life): a member row is indexed by the node
+-- ID (a ULID, fixed at 26 characters, so the index carries no length) and a
+-- service row by the service id of the catalogue (12 bits) [ARCH 11.1].
+-- Neither is ever reassigned to something else, which keeps a network
+-- manager's RRD history sound.
+--
+-- Note for anyone editing this file: a double hyphen ENDS a comment as well as
+-- starting one, so a comment must never contain a second one.
+-- =========================================================================
+IMPORTS
+    MODULE-IDENTITY, OBJECT-TYPE, NOTIFICATION-TYPE,
+    Gauge32, Unsigned32, TimeTicks, IpAddress
+        FROM SNMPv2-SMI
+    TEXTUAL-CONVENTION, DisplayString, TruthValue
+        FROM SNMPv2-TC
+    MODULE-COMPLIANCE, OBJECT-GROUP, NOTIFICATION-GROUP
+        FROM SNMPv2-CONF
+    usmd
+        FROM DEVLING-SMI;
+
+usmdMIB MODULE-IDENTITY
+    LAST-UPDATED "202612040000Z"
+    ORGANIZATION "DEVLING"
+    CONTACT-INFO
+        "DEVLING
+         Email: support@devling.fr"
+    DESCRIPTION
+        "State of a USMD-RDSH node: its identity and declared state, the
+         Unified System Domain (USD) it belongs to and its elected master,
+         its reference load, its protocols (NNDP, NCP, SP), the members of
+         the USD as this node sees them, and the service catalogue with the
+         node holding each service's balance VIP. All objects are read-only."
+    REVISION "202612040000Z"
+    DESCRIPTION
+        "Initial version."
+    ::= { usmd 2 }
+
+-- =========================================================================
+-- Textual conventions
+-- =========================================================================
+
+UsmdNodeState ::= TEXTUAL-CONVENTION
+    STATUS  current
+    DESCRIPTION
+        "A node state of the registry [ARCH 5.5]. The value is the 16-bit
+         code of the registry, family in the top four bits: 0x0000 awaiting
+         approval, 0x1000 synchronising, 0x2000 active, 0x3xxx inactive,
+         0x4xxx excluded. Values are added when the registry grows; none is
+         ever moved or reused."
+    SYNTAX  INTEGER {
+                approvalRequired(0),
+                synchronising(4096),
+                active(8192),
+                inactive(12288),
+                inactiveMutating(12544),
+                inactiveTimeout(12800),
+                inactiveEmergency(13056),
+                inactiveEmergencyResources(13057),
+                inactiveEmergencyDependencies(13058),
+                inactiveEmergencyHealthCheck(13059),
+                inactiveEmergencyUpdate(13060),
+                inactiveNndpTimeout(13312),
+                excludedNitAssociation(16384),
+                excludedInvalidEndorsement(16640),
+                excludedUnverifiableEndorsement(16896),
+                excludedInvalidEndOfService(17152),
+                excludedInvalidRevocation(17408)
+            }
+
+UsmdUlid ::= TEXTUAL-CONVENTION
+    DISPLAY-HINT "26a"
+    STATUS  current
+    DESCRIPTION
+        "A node ID, USDN or USCN: a ULID of 26 characters of Crockford
+         base 32 [NCP-02 6.1]. The empty string means not known or not
+         configured."
+    SYNTAX  OCTET STRING (SIZE (0 | 26))
+
+UsmdNodeId ::= TEXTUAL-CONVENTION
+    DISPLAY-HINT "26a"
+    STATUS  current
+    DESCRIPTION
+        "A node ID used as a table index: always 26 characters."
+    SYNTAX  OCTET STRING (SIZE (26))
+
+UsmdPerMille ::= TEXTUAL-CONVENTION
+    DISPLAY-HINT "d-1"
+    STATUS  current
+    DESCRIPTION
+        "A rate in per mille: 1000 is the whole resource [ARCH 6.1]."
+    SYNTAX  Gauge32 (0..1000)
+
+-- =========================================================================
+-- Tree
+-- =========================================================================
+
+usmdNotifications OBJECT IDENTIFIER ::= { usmdMIB 0 }
+usmdObjects       OBJECT IDENTIFIER ::= { usmdMIB 1 }
+usmdConformance   OBJECT IDENTIFIER ::= { usmdMIB 2 }
+
+usmdNodeInfo      OBJECT IDENTIFIER ::= { usmdObjects 1 }
+usmdDomain        OBJECT IDENTIFIER ::= { usmdObjects 2 }
+usmdLoad          OBJECT IDENTIFIER ::= { usmdObjects 3 }
+usmdProtocols     OBJECT IDENTIFIER ::= { usmdObjects 4 }
+
+-- =========================================================================
+-- 1: this node
+-- =========================================================================
+
+usmdNodeId OBJECT-TYPE
+    SYNTAX      UsmdUlid
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION
+        "The node ID of this node, derived from its Ed25519 key."
+    ::= { usmdNodeInfo 1 }
+
+usmdNodeState OBJECT-TYPE
+    SYNTAX      UsmdNodeState
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION
+        "The state this node declares about itself [ARCH 5.5]."
+    ::= { usmdNodeInfo 2 }
+
+usmdNodeAdmitted OBJECT-TYPE
+    SYNTAX      TruthValue
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION
+        "Whether this node holds an endorsement, that is, has been admitted
+         into its USD."
+    ::= { usmdNodeInfo 3 }
+
+usmdNodeAddress OBJECT-TYPE
+    SYNTAX      IpAddress
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION
+        "The IPv4 address of this node; 0.0.0.0 while it is not known."
+    ::= { usmdNodeInfo 4 }
+
+usmdNodeMutation OBJECT-TYPE
+    SYNTAX      DisplayString
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION
+        "The mutation this node hosts; empty when it hosts none [ARCH 8]."
+    ::= { usmdNodeInfo 5 }
+
+usmdNodeRoles OBJECT-TYPE
+    SYNTAX      DisplayString
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION
+        "The roles this node holds, comma separated, as the console spells
+         them: node-executor, and the operator roles it has been elected to
+         (usc-operator, usd-operator, node-operator) [ARCH 12.4]."
+    ::= { usmdNodeInfo 6 }
+
+usmdNodeHostedServices OBJECT-TYPE
+    SYNTAX      Gauge32
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION
+        "Number of services running and healthy on this node."
+    ::= { usmdNodeInfo 7 }
+
+usmdNodeReferences OBJECT-TYPE
+    SYNTAX      Gauge32
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION
+        "Number of reference nodes this node has chosen [ARCH 6.3]."
+    ::= { usmdNodeInfo 8 }
+
+usmdNodeVersion OBJECT-TYPE
+    SYNTAX      DisplayString
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION
+        "Version of the USMD-RDSH software."
+    ::= { usmdNodeInfo 9 }
+
+usmdNodeUptime OBJECT-TYPE
+    SYNTAX      TimeTicks
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION
+        "Time since the node process started, in hundredths of a second."
+    ::= { usmdNodeInfo 10 }
+
+-- =========================================================================
+-- 2: the USD and its master
+-- =========================================================================
+
+usmdUsdName OBJECT-TYPE
+    SYNTAX      UsmdUlid
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION
+        "USDN of the domain this node belongs to; empty when none is in
+         force."
+    ::= { usmdDomain 1 }
+
+usmdUsdLabel OBJECT-TYPE
+    SYNTAX      DisplayString
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION
+        "Readable name of the USD, signed with it [NCP-03 6.8]."
+    ::= { usmdDomain 2 }
+
+usmdUscName OBJECT-TYPE
+    SYNTAX      UsmdUlid
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION
+        "USCN of the cluster the USD belongs to; empty when none."
+    ::= { usmdDomain 3 }
+
+usmdUscLabel OBJECT-TYPE
+    SYNTAX      DisplayString
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION
+        "Readable name of the USC, signed with it [NCP-03 6.8]."
+    ::= { usmdDomain 4 }
+
+usmdNodeCount OBJECT-TYPE
+    SYNTAX      Gauge32
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION
+        "Number of nodes in the node table of the USD, this one included."
+    ::= { usmdDomain 5 }
+
+usmdActiveNodeCount OBJECT-TYPE
+    SYNTAX      Gauge32
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION
+        "Number of those nodes this node sees as active, itself included
+         when it is active."
+    ::= { usmdDomain 6 }
+
+usmdMasterId OBJECT-TYPE
+    SYNTAX      UsmdUlid
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION
+        "Node ID of the USD master elected by Raft; empty while unknown
+         [ARCH 12]."
+    ::= { usmdDomain 7 }
+
+usmdRaftRole OBJECT-TYPE
+    SYNTAX      INTEGER {
+                    notVoter(1),
+                    follower(2),
+                    candidate(3),
+                    leader(4)
+                }
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION
+        "The part this node plays in the election of the master."
+    ::= { usmdDomain 8 }
+
+usmdRaftTerm OBJECT-TYPE
+    SYNTAX      Unsigned32
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION
+        "The current Raft term, as this node knows it. It grows at every
+         election."
+    ::= { usmdDomain 9 }
+
+usmdRaftCommitIndex OBJECT-TYPE
+    SYNTAX      Unsigned32
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION
+        "Index of the last Raft entry this node knows to be committed."
+    ::= { usmdDomain 10 }
+
+usmdServiceCount OBJECT-TYPE
+    SYNTAX      Gauge32
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION
+        "Number of services in the catalogue in force [ARCH 11.1]."
+    ::= { usmdDomain 11 }
+
+-- =========================================================================
+-- 3: reference load [ARCH 6.1, 7.1]
+-- =========================================================================
+
+usmdLoadMemory OBJECT-TYPE
+    SYNTAX      UsmdPerMille
+    UNITS       "permille"
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION
+        "Memory in use, smoothed over the last three samples."
+    ::= { usmdLoad 1 }
+
+usmdLoadCpu OBJECT-TYPE
+    SYNTAX      UsmdPerMille
+    UNITS       "permille"
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION
+        "CPU in use, smoothed over the last three samples."
+    ::= { usmdLoad 2 }
+
+usmdLoadDisk OBJECT-TYPE
+    SYNTAX      UsmdPerMille
+    UNITS       "permille"
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION
+        "Fullest of the volumes the hosted services use, smoothed."
+    ::= { usmdLoad 3 }
+
+usmdLoadNetwork OBJECT-TYPE
+    SYNTAX      UsmdPerMille
+    UNITS       "permille"
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION
+        "Network throughput over the nominal speed of the interface,
+         smoothed."
+    ::= { usmdLoad 4 }
+
+usmdLoadReference OBJECT-TYPE
+    SYNTAX      UsmdPerMille
+    UNITS       "permille"
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION
+        "The reference load: the highest of the four rates above."
+    ::= { usmdLoad 5 }
+
+usmdLoadWeakenedThreshold OBJECT-TYPE
+    SYNTAX      UsmdPerMille
+    UNITS       "permille"
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION
+        "USD parameter 0x0004: the reference load at which a node is
+         weakened."
+    ::= { usmdLoad 6 }
+
+usmdLoadEmergencyThreshold OBJECT-TYPE
+    SYNTAX      UsmdPerMille
+    UNITS       "permille"
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION
+        "USD parameter 0x0005: the reference load at which a node is in
+         emergency."
+    ::= { usmdLoad 7 }
+
+usmdLoadStatus OBJECT-TYPE
+    SYNTAX      INTEGER {
+                    normal(1),
+                    weakened(2),
+                    emergency(3)
+                }
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION
+        "The reference load against the two thresholds."
+    ::= { usmdLoad 8 }
+
+-- =========================================================================
+-- 4: protocols
+-- =========================================================================
+
+usmdNndpRunning OBJECT-TYPE
+    SYNTAX      TruthValue
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION
+        "Whether NNDP (neighbour discovery) is running [NNDP-01]."
+    ::= { usmdProtocols 1 }
+
+usmdNndpNeighbours OBJECT-TYPE
+    SYNTAX      Gauge32
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION
+        "Number of NNDP neighbours heard [NNDP-01 6.2]."
+    ::= { usmdProtocols 2 }
+
+usmdNcpListening OBJECT-TYPE
+    SYNTAX      TruthValue
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION
+        "Whether the NCP transport is listening [NCP-02 4]."
+    ::= { usmdProtocols 3 }
+
+usmdSpRunning OBJECT-TYPE
+    SYNTAX      TruthValue
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION
+        "Whether the SP engine is running [SP-01]."
+    ::= { usmdProtocols 4 }
+
+usmdSpSessions OBJECT-TYPE
+    SYNTAX      Gauge32
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION
+        "Number of SP sessions open [SP-01 7]."
+    ::= { usmdProtocols 5 }
+
+usmdSpFlows OBJECT-TYPE
+    SYNTAX      Gauge32
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION
+        "Number of SP flows tracked [SP-01 6.3]."
+    ::= { usmdProtocols 6 }
+
+-- =========================================================================
+-- 5: members of the USD, as this node sees them [NCP-02 7.8]
+-- =========================================================================
+
+usmdMemberTable OBJECT-TYPE
+    SYNTAX      SEQUENCE OF UsmdMemberEntry
+    MAX-ACCESS  not-accessible
+    STATUS      current
+    DESCRIPTION
+        "One row per node of the node table of the USD, this one included."
+    ::= { usmdObjects 5 }
+
+usmdMemberEntry OBJECT-TYPE
+    SYNTAX      UsmdMemberEntry
+    MAX-ACCESS  not-accessible
+    STATUS      current
+    DESCRIPTION
+        "A node of the USD, from its latest signed record and what this node
+         observes of it."
+    INDEX       { usmdMemberId }
+    ::= { usmdMemberTable 1 }
+
+UsmdMemberEntry ::= SEQUENCE {
+    usmdMemberId              UsmdNodeId,
+    usmdMemberAddress         IpAddress,
+    usmdMemberDeclaredState   UsmdNodeState,
+    usmdMemberObservedState   UsmdNodeState,
+    usmdMemberMutation        DisplayString,
+    usmdMemberVoter           TruthValue,
+    usmdMemberLoad            UsmdPerMille,
+    usmdMemberIsSelf          TruthValue
+}
+
+usmdMemberId OBJECT-TYPE
+    SYNTAX      UsmdNodeId
+    MAX-ACCESS  not-accessible
+    STATUS      current
+    DESCRIPTION
+        "Node ID of the member."
+    ::= { usmdMemberEntry 1 }
+
+usmdMemberAddress OBJECT-TYPE
+    SYNTAX      IpAddress
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION
+        "IPv4 address of the member, from its record."
+    ::= { usmdMemberEntry 2 }
+
+usmdMemberDeclaredState OBJECT-TYPE
+    SYNTAX      UsmdNodeState
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION
+        "The state the member declares in its latest record."
+    ::= { usmdMemberEntry 3 }
+
+usmdMemberObservedState OBJECT-TYPE
+    SYNTAX      UsmdNodeState
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION
+        "The state this node attributes to the member: an exclusion or an
+         observed timeout when there is one, otherwise the declared state."
+    ::= { usmdMemberEntry 4 }
+
+usmdMemberMutation OBJECT-TYPE
+    SYNTAX      DisplayString
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION
+        "The mutation the member hosts; empty when none."
+    ::= { usmdMemberEntry 5 }
+
+usmdMemberVoter OBJECT-TYPE
+    SYNTAX      TruthValue
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION
+        "Whether the member votes in the election of the master."
+    ::= { usmdMemberEntry 6 }
+
+usmdMemberLoad OBJECT-TYPE
+    SYNTAX      UsmdPerMille
+    UNITS       "permille"
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION
+        "Reference load of the member, as last measured by this node. The
+         instance is absent for a member this node has not measured."
+    ::= { usmdMemberEntry 7 }
+
+usmdMemberIsSelf OBJECT-TYPE
+    SYNTAX      TruthValue
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION
+        "true for the row of the node answering."
+    ::= { usmdMemberEntry 8 }
+
+-- =========================================================================
+-- 6: service catalogue [ARCH 11.1, 14]
+-- =========================================================================
+
+usmdServiceTable OBJECT-TYPE
+    SYNTAX      SEQUENCE OF UsmdServiceEntry
+    MAX-ACCESS  not-accessible
+    STATUS      current
+    DESCRIPTION
+        "One row per service of the catalogue in force."
+    ::= { usmdObjects 6 }
+
+usmdServiceEntry OBJECT-TYPE
+    SYNTAX      UsmdServiceEntry
+    MAX-ACCESS  not-accessible
+    STATUS      current
+    DESCRIPTION
+        "A service of the catalogue."
+    INDEX       { usmdServiceIndex }
+    ::= { usmdServiceTable 1 }
+
+UsmdServiceEntry ::= SEQUENCE {
+    usmdServiceIndex       Unsigned32,
+    usmdServiceName        DisplayString,
+    usmdServiceArea        DisplayString,
+    usmdServiceVip         IpAddress,
+    usmdServiceInstances   Gauge32,
+    usmdServiceHostedHere  TruthValue,
+    usmdServiceVipOwner    UsmdUlid
+}
+
+usmdServiceIndex OBJECT-TYPE
+    SYNTAX      Unsigned32 (0..4095)
+    MAX-ACCESS  not-accessible
+    STATUS      current
+    DESCRIPTION
+        "The service id of the catalogue (12 bits)."
+    ::= { usmdServiceEntry 1 }
+
+usmdServiceName OBJECT-TYPE
+    SYNTAX      DisplayString
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION
+        "Name of the service."
+    ::= { usmdServiceEntry 2 }
+
+usmdServiceArea OBJECT-TYPE
+    SYNTAX      DisplayString
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION
+        "Name of the service area the service belongs to."
+    ::= { usmdServiceEntry 3 }
+
+usmdServiceVip OBJECT-TYPE
+    SYNTAX      IpAddress
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION
+        "The virtual address of the service."
+    ::= { usmdServiceEntry 4 }
+
+usmdServiceInstances OBJECT-TYPE
+    SYNTAX      Gauge32
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION
+        "Number of nodes of the USD whose mutation runs the service."
+    ::= { usmdServiceEntry 5 }
+
+usmdServiceHostedHere OBJECT-TYPE
+    SYNTAX      TruthValue
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION
+        "Whether the service runs, healthy, on the node answering."
+    ::= { usmdServiceEntry 6 }
+
+usmdServiceVipOwner OBJECT-TYPE
+    SYNTAX      UsmdUlid
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION
+        "Node ID of the node holding the balance VIP of the service; empty
+         when the service has no balance VIP or no holder is known."
+    ::= { usmdServiceEntry 7 }
+
+-- =========================================================================
+-- 0: notifications, sent as SNMPv2c traps to the configured receivers
+-- =========================================================================
+
+usmdNodeStateChange NOTIFICATION-TYPE
+    OBJECTS     { usmdNodeId, usmdNodeState }
+    STATUS      current
+    DESCRIPTION
+        "The state this node declares about itself has changed."
+    ::= { usmdNotifications 1 }
+
+usmdMasterChange NOTIFICATION-TYPE
+    OBJECTS     { usmdMasterId, usmdRaftTerm }
+    STATUS      current
+    DESCRIPTION
+        "This node has learnt of a new USD master."
+    ::= { usmdNotifications 2 }
+
+usmdLoadStatusChange NOTIFICATION-TYPE
+    OBJECTS     { usmdNodeId, usmdLoadReference, usmdLoadStatus }
+    STATUS      current
+    DESCRIPTION
+        "The reference load of this node has crossed a threshold, up or
+         down."
+    ::= { usmdNotifications 3 }
+
+usmdServiceVipOwnerChange NOTIFICATION-TYPE
+    OBJECTS     { usmdServiceName, usmdServiceVipOwner }
+    STATUS      current
+    DESCRIPTION
+        "The balance VIP of a service has moved to another node, or lost
+         its holder. The instance of the objects is the service id."
+    ::= { usmdNotifications 4 }
+
+-- =========================================================================
+-- Conformance
+-- =========================================================================
+
+usmdCompliances OBJECT IDENTIFIER ::= { usmdConformance 1 }
+usmdGroups      OBJECT IDENTIFIER ::= { usmdConformance 2 }
+
+usmdCompliance MODULE-COMPLIANCE
+    STATUS      current
+    DESCRIPTION
+        "A USMD-RDSH node implements every group."
+    MODULE
+        MANDATORY-GROUPS {
+            usmdNodeGroup, usmdDomainGroup, usmdLoadGroup,
+            usmdProtocolGroup, usmdMemberGroup, usmdServiceGroup,
+            usmdNotificationGroup
+        }
+    ::= { usmdCompliances 1 }
+
+usmdNodeGroup OBJECT-GROUP
+    OBJECTS {
+        usmdNodeId, usmdNodeState, usmdNodeAdmitted, usmdNodeAddress,
+        usmdNodeMutation, usmdNodeRoles, usmdNodeHostedServices,
+        usmdNodeReferences, usmdNodeVersion, usmdNodeUptime
+    }
+    STATUS      current
+    DESCRIPTION
+        "Identity and state of the node."
+    ::= { usmdGroups 1 }
+
+usmdDomainGroup OBJECT-GROUP
+    OBJECTS {
+        usmdUsdName, usmdUsdLabel, usmdUscName, usmdUscLabel,
+        usmdNodeCount, usmdActiveNodeCount, usmdMasterId, usmdRaftRole,
+        usmdRaftTerm, usmdRaftCommitIndex, usmdServiceCount
+    }
+    STATUS      current
+    DESCRIPTION
+        "The USD and its master."
+    ::= { usmdGroups 2 }
+
+usmdLoadGroup OBJECT-GROUP
+    OBJECTS {
+        usmdLoadMemory, usmdLoadCpu, usmdLoadDisk, usmdLoadNetwork,
+        usmdLoadReference, usmdLoadWeakenedThreshold,
+        usmdLoadEmergencyThreshold, usmdLoadStatus
+    }
+    STATUS      current
+    DESCRIPTION
+        "Reference load of the node."
+    ::= { usmdGroups 3 }
+
+usmdProtocolGroup OBJECT-GROUP
+    OBJECTS {
+        usmdNndpRunning, usmdNndpNeighbours, usmdNcpListening,
+        usmdSpRunning, usmdSpSessions, usmdSpFlows
+    }
+    STATUS      current
+    DESCRIPTION
+        "The node's protocols."
+    ::= { usmdGroups 4 }
+
+usmdMemberGroup OBJECT-GROUP
+    OBJECTS {
+        usmdMemberAddress, usmdMemberDeclaredState, usmdMemberObservedState,
+        usmdMemberMutation, usmdMemberVoter, usmdMemberLoad, usmdMemberIsSelf
+    }
+    STATUS      current
+    DESCRIPTION
+        "Members of the USD."
+    ::= { usmdGroups 5 }
+
+usmdServiceGroup OBJECT-GROUP
+    OBJECTS {
+        usmdServiceName, usmdServiceArea, usmdServiceVip,
+        usmdServiceInstances, usmdServiceHostedHere, usmdServiceVipOwner
+    }
+    STATUS      current
+    DESCRIPTION
+        "The service catalogue."
+    ::= { usmdGroups 6 }
+
+usmdNotificationGroup NOTIFICATION-GROUP
+    NOTIFICATIONS {
+        usmdNodeStateChange, usmdMasterChange, usmdLoadStatusChange,
+        usmdServiceVipOwnerChange
+    }
+    STATUS      current
+    DESCRIPTION
+        "Notifications of the node."
+    ::= { usmdGroups 7 }
+
+END

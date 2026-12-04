@@ -22,6 +22,7 @@ from usmd_rdsh.cli.store import ConfigStore, TokenStore
 
 if TYPE_CHECKING:  # pragma: no cover
     from usmd_rdsh.node.node import Node
+    from usmd_rdsh.snmp.agent import SnmpAgent
     from usmd_rdsh.web.server import WebServer
 
 log = logging.getLogger("usmd_rdsh.cli")
@@ -37,6 +38,7 @@ class Runtime:  # pylint: disable=too-many-instance-attributes
     document: ConfigDocument = field(default_factory=ConfigDocument)
     node: "Node | None" = None
     web: "WebServer | None" = None
+    snmp: "SnmpAgent | None" = None
     started_at: float = field(default_factory=time.time)
 
     # -- configuration -----------------------------------------------------
@@ -108,7 +110,7 @@ class Runtime:  # pylint: disable=too-many-instance-attributes
         return time.time() - self.started_at
 
 
-#: The one runtime of this process. ``main`` fills in ``node`` and ``web``.
+#: The one runtime of this process. ``main`` fills in ``node``, ``web`` and ``snmp``.
 RUNTIME = Runtime()
 
 

@@ -781,6 +781,23 @@ Un usd-operator élu gère tous les nœuds de son USD, un usc-operator élu tous
 | EXPO-21 | Limite | Mise à jour progressive : un nœud d'une version antérieure refuse les enregistrements Raft 0x08/0x09 (« malformed Raft record ») et ne connaît pas 0x0017/0x0018 | open | Mettre tous les nœuds à jour avant de déclarer une `balance` |
 | EXPO-22 | Limite | Partition réseau : un ancien porteur isolé garde la VIP tant qu'il se croit porteur | open | Un nœud qui n'est plus Actif la libère ; pas de clôture (fencing) au-delà |
 
+### Annexe D. Supervision SNMP (extension, hors draft, demandée le 2026-12-04)
+
+Agent SNMP du nœud, servant USMD-MIB sous l'arc 3 de DEVLING-SMI (PEN 66200). Les deux modules sont dans `mibs/`.
+
+| ID | Niveau | Exigence | État | Remarque |
+|---|---|---|---|---|
+| SNMP-01 | Demande | Arc USMD dans DEVLING-SMI | done | `usmd` = { devling 3 }, `usmdProducts` = { usmd 1 }, `usmdNode` = { usmdProducts 1 } (sysObjectID `.1.3.6.1.4.1.66200.3.1.1`) ; révision 202612040000Z. Compilés par pysmi (analyseur SMIv2 strict) avec SNMPv2-SMI/TC/CONF |
+| SNMP-02 | Demande | USMD-MIB | done | `usmdMIB` = { usmd 2 } : nœud (identifiant, état 16 bits [ARCH 5.5] en TC `UsmdNodeState`, admis, adresse, mutation, rôles, services hébergés, références, version, uptime), USD (USDN/USCN et libellés, nœuds, nœuds actifs, maître, rôle et terme Raft, index validé, services), charge en ‰ [ARCH 6.1] et état (normal/weakened/emergency), protocoles (NNDP, NCP, SP), table des membres (index : identifiant de nœud, 26 caractères, sans longueur), table des services (index : identifiant de service, porteur de la VIP de répartition), 4 notifications, conformité |
+| SNMP-03 | Demande | Agent configurable | done | `config system snmp` : `status`, `listen-address` (0.0.0.0), `port` (161), `community` (secrète, requise pour activer), `allowed-managers` (adresses ou préfixes IPv4, vide : tous), `contact`, `location`, `trap-receivers` (IPv4 ou IPv4:port, 162 par défaut), `trap-community` (vide : celle de lecture). Section `system: snmp:` de `usmd.yaml`. Un commit arrête et relance l'agent ; un port qui ne se lie pas est rapporté (`show snmp`), le nœud démarre quand même. L'unité systemd détient déjà `CAP_NET_BIND_SERVICE` |
+| SNMP-04 | Demande | SNMPv1 et v2c en lecture seule | done | GET, GETNEXT, GETBULK (v2c ; réponse réduite à 8 Kio plutôt que tooBig) ; SET refusé (notWritable en v2c, noSuchName en v1) ; noSuchObject / noSuchInstance / endOfMibView en v2c, noSuchName en v1. Instantané du nœud repris au plus une fois par seconde : un parcours voit un nœud cohérent. Groupe system de MIB-II (sysDescr, sysObjectID, sysUpTime, sysContact, sysName = nom d'hôte, sysLocation, sysServices 72) |
+| SNMP-05 | Demande | Requêtes non autorisées ignorées | done | Autre communauté (comparaison à temps constant), autre version (v3), adresse hors `allowed-managers`, message mal formé : pas de réponse, compteur dans `show snmp` |
+| SNMP-06 | Demande | Traps SNMPv2c | done | coldStart au démarrage de l'agent, puis, vérifié toutes les 5 s : `usmdNodeStateChange`, `usmdMasterChange`, `usmdLoadStatusChange`, `usmdServiceVipOwnerChange` |
+| SNMP-07 | Demande | Consultation | done | `show snmp` (état, adresse, sysObjectID, gestionnaires, récepteurs, compteurs, dernier trap, erreur) |
+| SNMP-08 | Demande | Tests | done | `tests/test_snmp.py` (15 tests : BER, GET/GETNEXT/GETBULK, v1, SET, accès, UDP réel et traps, console, `usmd.yaml`, instantané d'un `Node`) ; interopérabilité vérifiée avec pysnmp (walk v1 et v2c, bulkwalk, SET refusé, mauvaise communauté sans réponse) |
+| SNMP-09 | Limite | Pas de SNMPv3 (authentification, chiffrement) | open | La communauté passe en clair : restreindre par `allowed-managers` et au réseau d'administration |
+| SNMP-10 | Limite | LibreNMS ne reconnaît pas encore `usmdNode` | open | Ajouter une définition d'OS (sysObjectID `.1.3.6.1.4.1.66200.3.1.1`) et les MIB à nan-librenms, où vit aussi la copie partagée de DEVLING-SMI |
+
 ---
 
 # Partie 2 — NCP

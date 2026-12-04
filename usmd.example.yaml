@@ -51,3 +51,18 @@ web:
   password: changeme # Change this!
   ssl_cert: "" # PEM path; empty = auto-generated self-signed
   ssl_key: ""
+
+# -----------------------------------------------------------------------
+# SNMP agent (SNMPv1/v2c, read-only): USMD-MIB, see mibs/
+# -----------------------------------------------------------------------
+system:
+  snmp:
+    status: false # true to answer SNMP requests
+    listen-address: 0.0.0.0
+    port: 161
+    community: "" # read-only community, required to enable
+    allowed-managers: [] # IPv4 addresses or prefixes; empty = any
+    contact: ""
+    location: ""
+    trap-receivers: [] # e.g. [10.0.0.9, "10.0.0.10:1162"]
+    trap-community: "" # empty = the read community
