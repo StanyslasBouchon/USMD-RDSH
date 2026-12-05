@@ -222,3 +222,10 @@ usmd.sock
 
 # Development cluster (python -m usmd_rdsh.dev)
 .usmd-dev/
+
+# graphify: keep the graph, drop the cache and per-machine state
+graphify-out/cache/
+graphify-out/.graphify_root
+graphify-out/.graphify_python
+graphify-out/.graphify_partition_cache.json
+graphify-out/.needs_update
