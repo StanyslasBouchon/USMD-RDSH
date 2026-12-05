@@ -1,8 +1,11 @@
-"""What the agent serves: the system group of MIB-II and USMD-MIB.
+"""What the agent serves: the host, the SNMP engine and USMD-MIB.
 
-:func:`snapshot` reads the running node once and returns every instance as a
-sorted list of ``(oid, value)``; GET, GETNEXT and GETBULK are answered from it.
-The OIDs are those of ``mibs/USMD-MIB`` (under ``usmd 2``, DEVLING-SMI).
+:func:`snapshot` reads the machine and the running node once and returns every
+instance as a sorted list of ``(oid, value)``; GET, GETNEXT and GETBULK are
+answered from it. The node's agent stands in for snmpd, so beside USMD-MIB
+(``mibs/USMD-MIB``, under ``usmd 2`` of DEVLING-SMI) it serves the system group,
+the host MIBs of :mod:`usmd_rdsh.snmp.host` and the snmpEngine group of
+SNMP-FRAMEWORK-MIB.
 """
 
 from __future__ import annotations
@@ -51,6 +54,9 @@ MASTER_ID_0 = DOMAIN + (7, 0)
 RAFT_TERM_0 = DOMAIN + (9, 0)
 LOAD_REFERENCE_0 = LOAD + (5, 0)
 LOAD_STATUS_0 = LOAD + (8, 0)
+
+#: snmpEngineMaxMessageSize, and what the agent announces in msgMaxSize.
+MAX_MESSAGE_SIZE = 65507
 
 RAFT_ROLES = {"follower": 2, "candidate": 3, "leader": 4}
 LOAD_STATUS = {"normal": 1, "weakened": 2, "emergency": 3}
@@ -107,8 +113,11 @@ def _section(pairs: dict, name: str, fill: Callable[[dict], None]) -> None:
 
 
 def snapshot(*, contact: str = "", location: str = "", agent_started: float | None = None,
-             runtime=None) -> Snapshot:
-    """Read the node once."""
+             runtime=None, host=None, engine=None) -> Snapshot:
+    """Read the machine and the node once.
+
+    *host* is the agent's :class:`~usmd_rdsh.snmp.host.Host` (left out: no host
+    MIBs), *engine* its SNMPv3 :class:`~usmd_rdsh.snmp.usm.Engine`."""
     if runtime is None:
         from usmd_rdsh.cli.runtime import RUNTIME  # pylint: disable=import-outside-toplevel
         runtime = RUNTIME
@@ -127,6 +136,10 @@ def snapshot(*, contact: str = "", location: str = "", agent_started: float | No
         p[SYSTEM + (7, 0)] = Value.integer(72)  # transport (4) and application (7) layers
 
     _section(pairs, "system", system)
+    if host is not None:
+        host.fill(pairs, started)
+    if engine is not None:
+        _section(pairs, "snmpEngine", lambda p: _engine(p, engine))
     node = runtime.node
     if node is not None:
         _section(pairs, "usmdNodeInfo", lambda p: _node_info(p, node, runtime))
@@ -136,6 +149,15 @@ def snapshot(*, contact: str = "", location: str = "", agent_started: float | No
         _section(pairs, "usmdMemberTable", lambda p: _members(p, node))
         _section(pairs, "usmdServiceTable", lambda p: _services(p, node))
     return Snapshot.of(pairs)
+
+
+def _engine(p: dict, engine) -> None:
+    from usmd_rdsh.snmp.usm import SNMP_ENGINE  # pylint: disable=import-outside-toplevel
+
+    p[SNMP_ENGINE + (1, 0)] = Value.string(engine.engine_id)
+    p[SNMP_ENGINE + (2, 0)] = Value.integer(engine.boots)
+    p[SNMP_ENGINE + (3, 0)] = Value.integer(engine.time)
+    p[SNMP_ENGINE + (4, 0)] = Value.integer(MAX_MESSAGE_SIZE)
 
 
 def _version() -> str:

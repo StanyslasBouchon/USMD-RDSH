@@ -357,24 +357,49 @@ When node A’s dashboard shows node B, it sends NCP **REQUEST_SNAPSHOT** (ID 9)
 
 ## SNMP monitoring
 
-Each node can run an SNMP agent (SNMPv1/v2c, read-only) serving the system group of MIB-II and **USMD-MIB**: node state, USD and master, reference load, protocols, members of the USD and the service catalogue with the holder of each balance VIP. The MIBs are in [`mibs/`](mibs/): `DEVLING-SMI` (PEN 66200, the USMD product line is arc 3) and `USMD-MIB` (`.1.3.6.1.4.1.66200.3.2`). A node reports `.1.3.6.1.4.1.66200.3.1.1` as its sysObjectID.
+Each node runs its own SNMP agent (read-only), which stands in for snmpd on the machine: do not run snmpd beside it on UDP 161. It serves:
+
+| Branch | Content |
+|---|---|
+| `1.3.6.1.2.1.1` | system group (sysObjectID `.1.3.6.1.4.1.66200.3.1.1`) |
+| `1.3.6.1.2.1.2`, `.31` | IF-MIB: `ifTable` and `ifXTable` (64-bit counters, ifName, ifHighSpeed) |
+| `1.3.6.1.2.1.4` | IP-MIB: addresses (`ipAddrTable`, `ipAddressTable`, IPv4 and IPv6) and the ARP/NDP cache (`ipNetToMediaTable`, `ipNetToPhysicalTable`) |
+| `1.3.6.1.2.1.17` | BRIDGE-MIB and Q-BRIDGE-MIB: the FDB of the Linux bridges, each bridge port numbered by its ifIndex |
+| `1.3.6.1.2.1.25` | HOST-RESOURCES-MIB: uptime, processes, memory, swap and volumes (`hrStorage`), processors and their load |
+| `1.3.6.1.4.1.2021` | UCD-SNMP-MIB (memory, load averages, raw CPU counters) and UCD-DISKIO-MIB (per-disk I/O) |
+| `1.3.6.1.4.1.66200.3.2` | **USMD-MIB**: node state, USD and master, reference load, protocols, members of the USD, the service catalogue with the holder of each balance VIP |
+| `1.3.6.1.6.3.10.2.1` | snmpEngine (SNMP-FRAMEWORK-MIB): engine id, boots, time |
+
+The host is read in the background every 5 seconds: a request is answered from the last read, so a hung volume never stalls the node. Volumes and disks keep their index across restarts (`snmp-index.json` in the state directory). The MIBs are in [`mibs/`](mibs/): `DEVLING-SMI` (PEN 66200, the USMD product line is arc 3) and `USMD-MIB`.
+
+**Versions.** v2c (and v1) are served while a community is set; v3 while a `usm-user` exists. Leave the community empty for a node polled in v3 only. v3 users: authentication `md5`, `sha`, `sha224`, `sha256`, `sha384`, `sha512`, privacy `des`, `aes`, `aes192`, `aes256` (AES-192/256 with the key extension net-snmp uses, `-x AES-192` / `AES-256`). A user is served at exactly the level its protocols give it. The engine id is generated once and kept, with the boots counter, in `snmp-engine.json`; `set engine-id` fixes it.
 
 ```
+config system usm-user
+  edit nms
+    set auth sha256
+    set auth-password <passphrase>
+    set priv aes
+    set priv-password <passphrase>
+  next
+end
 config system snmp
-  set community <secret>
   set allowed-managers 10.0.0.0/24
   set trap-receivers 10.0.0.9
+  set trap-version v3
+  set trap-user nms
   set location rack-2
   set status enable
 end
 show snmp
 ```
 
-Traps (SNMPv2c): coldStart when the agent starts, then `usmdNodeStateChange`, `usmdMasterChange`, `usmdLoadStatusChange` and `usmdServiceVipOwnerChange`. Requests from outside `allowed-managers` or with another community get no answer. There is no SNMPv3: keep the agent on the admin network.
+```
+snmpwalk -v3 -l authPriv -u nms -a SHA-256 -A <passphrase> -x AES -X <passphrase> <node-address> .1
+snmpwalk -v2c -c <community> -m +USMD-MIB -M +./mibs <node-address> USMD-MIB::usmdMIB
+```
 
-```
-snmpwalk -v2c -c <secret> -m +USMD-MIB -M +./mibs <node-address> USMD-MIB::usmdMIB
-```
+Traps: coldStart when the agent starts, then `usmdNodeStateChange`, `usmdMasterChange`, `usmdLoadStatusChange` and `usmdServiceVipOwnerChange`. They go in v2c with `trap-community`, or in v3 as `trap-user` from the node's engine: on the receiver, create the user under the engine id `show snmp` prints (`createUser -e 0x<engine-id> nms SHA-256 <passphrase> AES <passphrase>` in `snmptrapd.conf`). Requests from outside `allowed-managers` get no answer, in any version; a wrong community gets none either, and v3 answers with the usmStats report RFC 3414 says.
 
 ---
 

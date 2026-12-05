@@ -11,6 +11,7 @@ from usmd_rdsh.cli.logbuffer import SEVERITY_KEYWORDS
 from usmd_rdsh.cli.runtime import RUNTIME
 from usmd_rdsh.cli.views.common import NODE_ACCESS, IPv4, LogLevel, Port
 from usmd_rdsh.node.capture import CAPTURE
+from usmd_rdsh.snmp.usm import AuthProtocol, PrivProtocol
 
 
 class GlobalConfig(BaseModel):
@@ -169,22 +170,107 @@ class WebInterfaceView(ConfigNode):
             await RUNTIME.web.reconfigure(config)
 
 
+class TrapVersion(StrEnum):
+    """How the traps are sent."""
+
+    V2C = "v2c"
+    V3 = "v3"
+
+
 class SnmpConfig(BaseModel):
-    """The SNMP agent: SNMPv1/v2c, read-only, USMD-MIB (mibs/USMD-MIB)."""
+    """The SNMP agent: v2c (and v1) with a community, v3 with 'system usm-user'.
+
+    It serves the host's MIBs (IF-MIB, IP-MIB, HOST-RESOURCES-MIB,
+    UCD-SNMP-MIB) and USMD-MIB (mibs/USMD-MIB), read-only."""
 
     status: bool = Field(False, description="Answer SNMP requests")
     listen_address: IPv4 = Field("0.0.0.0", description="Address to bind")
     port: Port = Field(161, description="UDP port")
     community: Annotated[str, Secret] = Field(
-        "", description="Read-only community (required to enable)")
+        "", description="Read-only community of v1/v2c (empty: v3 only)")
     allowed_managers: list[str] = Field(
         [], description="IPv4 addresses or prefixes allowed to poll (empty: any)")
     contact: str = Field("", description="sysContact")
     location: str = Field("", description="sysLocation")
+    engine_id: str = Field(
+        "", description="snmpEngineID in hex (empty: generated once, kept in the state)")
     trap_receivers: list[str] = Field(
-        [], description="Where SNMPv2c traps go: IPv4 or IPv4:port (162 by default)")
+        [], description="Where traps go: IPv4 or IPv4:port (162 by default)")
+    trap_version: TrapVersion = Field(TrapVersion.V2C, description="v2c or v3 traps")
     trap_community: Annotated[str, Secret] = Field(
-        "", description="Community of the traps (empty: the read community)")
+        "", description="Community of v2c traps (empty: the read community)")
+    trap_user: str = Field("", description="usm-user the v3 traps are sent as")
+
+
+class UsmUserConfig(BaseModel):
+    """An SNMPv3 user (USM, RFC 3414): its protocols give its security level."""
+
+    name: str = Field(description="securityName, 1 to 32 characters")
+    auth: AuthProtocol = Field(AuthProtocol.SHA,
+                               description="none md5 sha sha224 sha256 sha384 sha512")
+    auth_password: Annotated[str, Secret] = Field(
+        "", description="Authentication passphrase, 8 characters or more")
+    priv: PrivProtocol = Field(PrivProtocol.AES, description="none des aes aes192 aes256")
+    priv_password: Annotated[str, Secret] = Field(
+        "", description="Privacy passphrase, 8 characters or more")
+
+
+def check_usm_user(user: UsmUserConfig) -> None:
+    """Rules of one user that need several fields (RFC 3414 11.2)."""
+    if not 1 <= len(user.name.encode()) <= 32:
+        raise ValueError(f"usm-user '{user.name}': a name is 1 to 32 octets")
+    if user.priv is not PrivProtocol.NONE and user.auth is AuthProtocol.NONE:
+        raise ValueError(f"usm-user '{user.name}': privacy needs authentication")
+    if user.auth is not AuthProtocol.NONE and len(user.auth_password) < 8:
+        raise ValueError(f"usm-user '{user.name}': set auth-password, 8 characters or more")
+    if user.priv is not PrivProtocol.NONE and len(user.priv_password) < 8:
+        raise ValueError(f"usm-user '{user.name}': set priv-password, 8 characters or more")
+
+
+class _SnmpPending:
+    """One commit's SNMP nodes: the agent is reconfigured once both are known."""
+
+    def __init__(self) -> None:
+        self.pending: dict[str, object] = {}
+
+    def record(self, path: str, config: object) -> None:
+        self.pending[path] = config
+
+    def current(self, path: str):
+        return self.pending[path] if path in self.pending else RUNTIME.config(path)
+
+    async def settle(self) -> None:
+        from usmd_rdsh.snmp.agent import (  # pylint: disable=import-outside-toplevel
+            parse_engine_id,
+            parse_managers,
+            parse_receivers,
+        )
+
+        if not self.pending:
+            return
+        try:
+            config: SnmpConfig = self.current("system snmp")
+            users: dict[str, UsmUserConfig] = self.current("system usm-user")
+        finally:
+            self.pending = {}
+        for user in users.values():
+            check_usm_user(user)
+        if config.status and not config.community and not users:
+            raise ValueError("set community (v2c) or add a usm-user (v3) before enabling "
+                             "the SNMP agent")
+        if config.community and len(config.community) > 255:
+            raise ValueError("a community is at most 255 characters")
+        parse_managers(config.allowed_managers)
+        parse_receivers(config.trap_receivers)
+        if config.engine_id:
+            parse_engine_id(config.engine_id)
+        if config.trap_version == TrapVersion.V3 and config.trap_receivers                 and config.trap_user not in users:
+            raise ValueError("v3 traps: set trap-user to one of the usm-user names")
+        if RUNTIME.snmp is not None:
+            await RUNTIME.snmp.reconfigure(config, users)
+
+
+SNMP = _SnmpPending()
 
 
 @view("system snmp", model=SnmpConfig, **NODE_ACCESS)
@@ -193,14 +279,20 @@ class SnmpView(ConfigNode):
     'set status disable'."""
 
     async def apply(self, config: SnmpConfig) -> None:
-        from usmd_rdsh.snmp.agent import (  # pylint: disable=import-outside-toplevel
-            parse_managers, parse_receivers)
+        SNMP.record("system snmp", config)
 
-        if config.status and not config.community:
-            raise ValueError("set community before enabling the SNMP agent")
-        if config.community and len(config.community) > 255:
-            raise ValueError("a community is at most 255 characters")
-        parse_managers(config.allowed_managers)
-        parse_receivers(config.trap_receivers)
-        if RUNTIME.snmp is not None:
-            await RUNTIME.snmp.reconfigure(config)
+    async def settle(self) -> None:
+        await SNMP.settle()
+
+
+@view("system usm-user", model=UsmUserConfig, table=True, key="name", **NODE_ACCESS)
+class UsmUserView(ConfigNode):
+    """SNMPv3 users of the agent: authentication and privacy of each."""
+
+    async def apply(self, config: dict[str, UsmUserConfig]) -> None:
+        for user in config.values():
+            check_usm_user(user)
+        SNMP.record("system usm-user", config)
+
+    async def settle(self) -> None:
+        await SNMP.settle()

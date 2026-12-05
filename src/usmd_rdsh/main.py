@@ -109,7 +109,7 @@ async def _main(args: argparse.Namespace) -> None:
     consoles = None
     if not one_shot:
         RUNTIME.web = WebServer(factory)
-        RUNTIME.snmp = SnmpAgent()
+        RUNTIME.snmp = SnmpAgent(state=state_directory())
         # Dev nodes share the machine: each listens in its own state directory.
         consoles = control.ControlServer(
             factory, state_directory().path("usmd.sock") if args.dev is not None else None)

@@ -57,12 +57,21 @@ web:
 # -----------------------------------------------------------------------
 system:
   snmp:
-    status: false # true to answer SNMP requests
+    status: false # true to answer SNMP requests (host MIBs and USMD-MIB, read-only)
     listen-address: 0.0.0.0
     port: 161
-    community: "" # read-only community, required to enable
+    community: "" # v1/v2c read-only community; empty = v3 only
     allowed-managers: [] # IPv4 addresses or prefixes; empty = any
     contact: ""
     location: ""
+    engine-id: "" # snmpEngineID in hex; empty = generated once and kept
     trap-receivers: [] # e.g. [10.0.0.9, "10.0.0.10:1162"]
-    trap-community: "" # empty = the read community
+    trap-version: v2c # v2c or v3
+    trap-community: "" # v2c traps; empty = the read community
+    trap-user: "" # v3 traps: one of the usm-user names
+  usm-user: {} # SNMPv3 users, e.g.
+  #   nms:
+  #     auth: sha256 # none md5 sha sha224 sha256 sha384 sha512
+  #     auth-password: "change-me-please"
+  #     priv: aes # none des aes aes192 aes256
+  #     priv-password: "change-me-too"
