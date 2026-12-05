@@ -407,6 +407,8 @@ async def show_usd_assignments() -> list[dict]:
             ("Instances in the USD", r["instances"]),
             ("Bounds", r["bounds"]),
             ("Health failures in a row", r["health_failures"]),
+            ("Preparations", "\n" + "\n".join(r["preparations"]) if r.get("preparations")
+             else "-"),
             ("Last runs", "\n" + "\n".join(r["runs"]) if r["runs"] else "-"),
             ("Transmutations", "\n" + "\n".join(r["history"]) if r["history"] else "-"),
         ])))
@@ -414,9 +416,16 @@ async def show_mutation_status() -> dict:
     node = RUNTIME.node
     if node is None:
         return {"mutation": "", "version": "", "instances": 0, "bounds": "", "runs": [],
-                "history": [], "health_failures": 0}
+                "history": [], "health_failures": 0, "preparations": []}
     props = node.signed.mutations.get(node.mutation)
+    from usmd_rdsh.node.ephemeral import host_of  # pylint: disable=import-outside-toplevel
+
+    origin = f"mutation {node.mutation}"
+    prepared = sorted((j for j in host_of(node).jobs.values() if j.origin == origin),
+                      key=lambda j: j.started) if node.mutation else []
     return {
+        "preparations": [f"  {j.name}: {j.status} ({j.duration:.1f}s, "
+                         f"{j.row()['started']}, id {j.id[:8]})" for j in prepared],
         "mutation": node.mutation,
         "version": props.version if props else "",
         "instances": node.instance_count(node.mutation) if node.mutation else 0,

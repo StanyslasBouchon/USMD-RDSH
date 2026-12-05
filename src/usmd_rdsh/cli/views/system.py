@@ -11,6 +11,7 @@ from usmd_rdsh.cli.logbuffer import SEVERITY_KEYWORDS
 from usmd_rdsh.cli.runtime import RUNTIME
 from usmd_rdsh.cli.views.common import NODE_ACCESS, IPv4, LogLevel, Port
 from usmd_rdsh.node.capture import CAPTURE
+from usmd_rdsh.node.services import DEFAULT_INSTALL, DEFAULT_REFRESH
 from usmd_rdsh.snmp.usm import AuthProtocol, PrivProtocol
 
 
@@ -123,6 +124,12 @@ class ServiceHostConfig(BaseModel):
     balance_advert_interval: int = Field(
         200, ge=50, le=5000,
         description="Balance VIP advertisements to the standby, ms (takeover after 3 missed)")
+    package_install: str = Field(
+        DEFAULT_INSTALL, description="Command installing the 'packages' of a service or an "
+                                     "ephemeral mutation, the names appended (empty: none)")
+    package_refresh: str = Field(
+        DEFAULT_REFRESH, description="Command refreshing the package index when an install "
+                                     "failed, before trying again (empty: none)")
 
     @field_validator("balance_interface")
     @classmethod
@@ -151,6 +158,8 @@ class ServiceHostView(ConfigNode):
             node.load.volumes = list(config.volumes) or ["/"]
             node.settings.balance_interface = config.balance_interface
             node.settings.balance_advert_ms = config.balance_advert_interval
+            node.runner.install_command = config.package_install
+            node.runner.refresh_command = config.package_refresh
 
 
 @view("system web-interface", model=WebInterfaceConfig, **NODE_ACCESS)

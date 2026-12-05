@@ -478,6 +478,10 @@ update: []                # optional — in-place update when a newer definition
 
 If **Apply locally** is enabled, the daemon runs the relevant phases on **this node** according to the update flow (including rollback when possible). Catalogue size may be constrained by **`usd.min_services`** and **`usd.max_services`** in configuration (see [Configuration](#configuration)).
 
+### Packages and ephemeral mutations
+
+A service file may list `packages: [nginx, curl]` (or `config service` → `set packages`): the node installs them before `build` and `update`, through the root relay. One-off jobs signed by the USC authority (a rolling package upgrade, SNMP installed everywhere…) are deployed batch by batch with `execute ephemeral sign` / `execute ephemeral deploy`. See [readme/paquets-et-mutations-ephemeres.md](readme/paquets-et-mutations-ephemeres.md) (French).
+
 ### Files on disk (optional)
 
 You can maintain the same YAML in a repository and paste it into the form, or use the same structure in automation. The parser also supports `ServiceYamlParser.parse_file(path)` in code, where the **service name** is taken from the **file name without extension**.

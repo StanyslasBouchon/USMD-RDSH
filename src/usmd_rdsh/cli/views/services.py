@@ -1,4 +1,5 @@
-"""``config mutation`` and ``config service``: roles and what they run [ARCH 8]."""
+"""``config mutation``, ``config service`` and ``config preparation``: roles, what
+they run and what prepares a node for them [ARCH 8]."""
 
 from enum import StrEnum
 from typing import Self
@@ -8,6 +9,7 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 
 from usmd_rdsh.cli.bridge import AUTHORITY
 from usmd_rdsh.cli.views.common import NODE_ACCESS, IPv4
+from usmd_rdsh.node.services import ServiceFileError, parse_packages
 
 
 class MutationConfig(BaseModel):
@@ -30,6 +32,10 @@ class MutationConfig(BaseModel):
         60, ge=0, description="Seconds a node takes to adopt the role, builds included "
                               "(Tmoy) [ARCH 7.1]"
     )
+    prepare: list[str] = Field(
+        [], description="Preparations ('config preparation') a node runs once, in this order, "
+                        "before building the services"
+    )
 
     @model_validator(mode="after")
     def _bounds(self) -> Self:
@@ -37,6 +43,8 @@ class MutationConfig(BaseModel):
             raise ValueError("max-instances cannot be below min-instances")
         if len(set(self.services)) != len(self.services):
             raise ValueError("a service is listed twice")
+        if len(set(self.prepare)) != len(self.prepare):
+            raise ValueError("a preparation is listed twice")
         return self
 
 
@@ -46,6 +54,38 @@ class MutationView(ConfigNode):
 
     async def apply(self, config) -> None:
         AUTHORITY.record("mutation", config)
+
+    async def settle(self) -> None:
+        await AUTHORITY.settle()
+
+
+class PreparationConfig(BaseModel):
+    """A preparation: an ephemeral mutation tied to mutations (extension).
+
+    A node taking a mutation that lists it runs it once, before building the
+    services; it is signed with the mutation, so it never expires.
+    """
+
+    name: str = Field(description="Name, given to 'config mutation' -> 'set prepare'")
+    job_file: str = Field("", description="YAML job on the authority: packages, files, run, "
+                                          "check (the format of 'execute ephemeral sign')")
+    files: list[str] = Field(
+        [], description="Files on the authority the steps use, written to $USMD_FILES_DIR")
+
+    @field_validator("name")
+    @classmethod
+    def _name(cls, value: str) -> str:
+        if not value.strip() or len(value) > 64:
+            raise ValueError("a name of 1 to 64 characters")
+        return value
+
+
+@view("preparation", model=PreparationConfig, table=True, key="name", **NODE_ACCESS)
+class PreparationView(ConfigNode):
+    """Preparations: one-off jobs a node runs before building a mutation's services."""
+
+    async def apply(self, config) -> None:
+        AUTHORITY.record("preparation", config)
 
     async def settle(self) -> None:
         await AUTHORITY.settle()
@@ -83,8 +123,19 @@ class ServiceConfig(BaseModel):
     files: list[str] = Field(
         [], description="Files on the authority the sequences use (scripts, SQL...): signed with "
                         "the mutation, written to $USMD_FILES_DIR on every node hosting it")
+    packages: list[str] = Field(
+        [], description="Packages every node hosting it installs before build and update "
+                        "(added to the service file's 'packages'), e.g. nginx,curl")
     step_timeout: int = Field(300, ge=1, description="Unused: set 'timeout:' per step in the "
                                                      "service file (300 s by default)")
+
+    @field_validator("packages", mode="before")
+    @classmethod
+    def _packages(cls, value):
+        try:
+            return parse_packages(value)
+        except ServiceFileError as exc:
+            raise ValueError(str(exc)) from exc
 
     @field_validator("id")
     @classmethod
