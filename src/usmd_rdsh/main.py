@@ -7,7 +7,9 @@
     usmd --dev 2             virtual node 2 of a development cluster (127.0.0.3)
     usmd -c "show version"   run console lines and exit: on the running node,
                              or, with none, against the saved configuration
-                             without starting the node's protocols
+                             without starting the node's protocols; stops at
+                             the first failing line ("% Error: ...", "% Stopped
+                             at line N: ...", open block aborted, exit 3)
 
 Several virtual nodes at once: ``python -m usmd_rdsh.dev --nodes 3``.
 
@@ -69,10 +71,14 @@ def _arguments(argv: list[str] | None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-async def _run_commands(factory: ShellFactory, lines: list[str]) -> None:
+async def _run_commands(factory: ShellFactory, lines: list[str], yes: bool) -> int:
+    """``usmd -c`` with no node running: as through the socket (control.run_script)."""
     shell = factory.console()
-    for line in lines:
-        await shell.execute_line(line)
+
+    async def request(message: dict) -> dict:
+        return await control.run_line(shell, message["line"], message.get("confirm") is True)
+
+    return await control.run_script(request, lines, yes=yes)
 
 
 async def _serve(factory: ShellFactory, console: bool) -> None:
@@ -93,19 +99,12 @@ async def _serve(factory: ShellFactory, console: bool) -> None:
         await shell.run()
 
 
-async def _main(args: argparse.Namespace) -> None:
+async def _main(args: argparse.Namespace) -> int:
+    """Run the node, or the ``-c`` lines; the exit status."""
     factory = ShellFactory()
     operate.install(factory)  # the console lent to elected operators [ARCH 12.5]
     one_shot = bool(args.command)
-    if one_shot and args.yes:
-        from nan_actions.ports import set_confirm_prompt  # pylint: disable=import-outside-toplevel
-
-        class _Yes:
-            async def ask(self, message: str) -> bool:
-                logging.warning("[CLI] %s -> yes (--yes)", message)
-                return True
-
-        set_confirm_prompt(_Yes())
+    status = 0
     consoles = None
     if not one_shot:
         RUNTIME.web = WebServer(factory)
@@ -125,7 +124,7 @@ async def _main(args: argparse.Namespace) -> None:
             loop.add_signal_handler(number, main_task.cancel)
     try:
         if one_shot:
-            await _run_commands(factory, args.command)
+            status = await _run_commands(factory, args.command, args.yes)
         else:
             await consoles.start()
             await _serve(factory, console=not args.no_console)
@@ -139,6 +138,7 @@ async def _main(args: argparse.Namespace) -> None:
         if RUNTIME.node is not None and not one_shot:
             await RUNTIME.node.stop_services()
             await RUNTIME.node.stop()
+    return status
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -149,7 +149,7 @@ def main(argv: list[str] | None = None) -> None:
         running = control.running_node()
         if running is not None:
             if args.command:
-                control.run_lines(running, args.command, yes=args.yes)
+                sys.exit(control.run_lines(running, args.command, yes=args.yes))
             else:
                 control.attach(running)
             return
@@ -197,11 +197,14 @@ def main(argv: list[str] | None = None) -> None:
         RUNTIME.config_store.save_now(RUNTIME.document)
 
     try:
-        asyncio.run(_main(args))
+        status = asyncio.run(_main(args))
     except KeyboardInterrupt:
         sys.exit(1)
     except asyncio.CancelledError:
         logging.warning("[SYS] Stopped by a signal; services stopped cleanly")
+        return
+    if status:
+        sys.exit(status)
 
 
 if __name__ == "__main__":

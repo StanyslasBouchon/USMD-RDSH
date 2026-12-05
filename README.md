@@ -311,6 +311,20 @@ CLI options override the configuration file.
 | `usd_operator` | Node responsible for managing a USD               |
 | `ucd_operator` | Node responsible for managing a USC (cluster)     |
 
+**Management addresses.** The USC and the USD can each be given one management address that always leads to the node allowed to change the cluster and its nodes: the elected usd-operator holds the USD's, the elected usc-operator the USC's (from there, `node <id>` and `on <targets>` reach every node). On the node holding the USC key:
+
+```
+config usd
+set management-address 192.168.10.5/24
+set management-vlan 30          # optional, 0: the physical interface
+end
+config usc
+set management-address 192.168.10.6/24
+end
+```
+
+Both are signed with the USD properties (parameters 0x0016..0x001B; the USD that carries the USC's address is the one whose usc-operator holds it). Every node computes the holder from the table of operators: among the elected operators of the role that are Active, the smallest identifier. The holder puts the address on the interface of the balance VIPs (`config system service-host` → `balance-interface`, by default the interface holding the node's address), or on `<interface>.<vlan>` (shared with the balance VIPs of the same VLAN: created for the first address, deleted after the last, never when it existed before), and announces it by gratuitous ARP; when the master elects another operator or the holder leaves Active, the address moves. `show usd management` tells who holds each. Reach the operator over SSH, or serve the web interface on it with `config system web-interface` → `set listen-address 0.0.0.0`.
+
 ---
 
 ## Web dashboard

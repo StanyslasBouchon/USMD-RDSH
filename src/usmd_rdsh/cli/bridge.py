@@ -39,7 +39,8 @@ from usmd_rdsh.node.services import (
     load_yaml_stream,
     parse_service_file,
 )
-from usmd_rdsh.node.signed import USD_PARAMETERS, is_retired
+from usmd_rdsh.node import management
+from usmd_rdsh.node.signed import MANAGEMENT_CODES, USD_PARAMETERS, is_retired
 from usmd_rdsh.node.wire import WireError, is_ulid, now_ms
 
 log = logging.getLogger("usmd_rdsh.cli")
@@ -260,6 +261,7 @@ class AuthorityBridge:
             except WireError as exc:
                 raise ValueError(str(exc)) from exc
             _check_node_addresses(node, usd)
+            _check_management(node, usd)
             retired = _check_service_ids(node, usd)
             out_usd = usd.sign(key)
         for mutation in mutations:
@@ -316,6 +318,9 @@ class AuthorityBridge:
                                 label=usc_cfg.label)
         usd = None
         usd_name = usd_cfg.name or self._generate("usd", bool(usd_cfg.label))
+        if usc_cfg.management_address and not usd_name:
+            raise ValueError("the USC management address is signed with the properties of a "
+                             "USD: configure this USD first")
         if usd_name:
             usd_key = unb64u(usd_cfg.public_key) if usd_cfg.public_key else (
                 node.authority.usd.public if node.authority.usd else bytes(32))
@@ -331,8 +336,11 @@ class AuthorityBridge:
             parameters = {}
             for field_name, code in _CODES.items():
                 value = getattr(usd_cfg, field_name, None)
-                if value is not None:
+                if value is not None and code not in MANAGEMENT_CODES:
                     parameters[code] = int(value)
+            for scope, cfg in (("usd", usd_cfg), ("usc", usc_cfg)):
+                parameters.update(management.to_parameters(
+                    cfg.management_address, cfg.management_vlan, scope))
             usd = UsdProperties(usd_name, 0, usd_key, areas, catalog, parameters,
                                 label=usd_cfg.label)
         for name, m in mutations_cfg.items():
@@ -377,6 +385,28 @@ def _check_node_addresses(node, usd: UsdProperties) -> None:
                 f"area '{area.name}' ({net}) contains the node address(es) {', '.join(inside)}; "
                 "area prefixes must be disjoint from the addresses nodes use [ARCH 11.2]"
             )
+
+
+def _check_management(node, usd: UsdProperties) -> None:
+    """A management address is nobody's own address, outside the service areas,
+    and the USC's differs from the USD's."""
+    held = [m for m in (management.from_parameters(usd.parameters, s) for s in ("usd", "usc"))
+            if m is not None]
+    if len(held) == 2 and held[0].address == held[1].address:
+        raise ValueError(f"the USC and the USD cannot share the management address "
+                         f"{held[0].address}")
+    addresses = {node.settings.address} if node.settings.address else set()
+    addresses |= {e.record.address for e in node.tables.nodes.entries.values()
+                  if e.record.address}
+    for item in held:
+        if item.address in addresses:
+            raise ValueError(f"{item.address} is a node's own address: the {item.scope.upper()} "
+                             "management address moves from node to node, give it its own")
+        for area in usd.areas:
+            net = ipaddress.IPv4Network(f"{area.prefix}/{area.length}", strict=False)
+            if _in(item.address, net):
+                raise ValueError(f"the {item.scope.upper()} management address {item.address} "
+                                 f"is in service area '{area.name}' ({net}) [ARCH 11.2]")
 
 
 def _in(address: str, net: ipaddress.IPv4Network) -> bool:
@@ -522,8 +552,12 @@ def reflect() -> None:
         doc.set_field(("usd",), "label", usd.label)
         doc.set_field(("usd",), "public_key", b64u(usd.public_key))
         for code, value in usd.parameters.items():
-            if code in USD_PARAMETERS:
+            if code in USD_PARAMETERS and code not in MANAGEMENT_CODES:
                 doc.set_field(("usd",), USD_PARAMETERS[code][0], value)
+        for scope in ("usd", "usc"):
+            held = management.from_parameters(usd.parameters, scope)
+            doc.set_field((scope,), "management_address", held.cidr if held else "")
+            doc.set_field((scope,), "management_vlan", held.vlan if held else 0)
         doc.purge(("service-area",))
         names = {}
         for area in usd.areas:

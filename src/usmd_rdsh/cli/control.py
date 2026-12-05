@@ -13,9 +13,20 @@ node that runs there instead of starting a second node beside it.
 The exchange is one JSON object per line, as the web console's:
 
     -> {"line": "show node", "confirm": false}
-    <- {"output": [...], "prompt": "node1#", "needs_confirm": false, "exit": false}
+    <- {"output": [...], "prompt": "node1#", "needs_confirm": false, "exit": false,
+        "failed": false, "errors": []}
     -> {"complete": "show n"}
     <- {"candidates": [{"value": ..., "display": ..., "description": ...}]}
+
+``failed`` is true when the line reported an error (unknown command, refused
+line, failed commit); ``errors`` are those lines, also present in ``output``.
+
+``usmd -c LINE...`` (a script, NAN's driver) runs the lines in one session and
+stops at the first that fails or asks a confirmation ``-y`` did not give: every
+error line is printed as ``% Error: <text>``, then ``% Stopped at line N: <line>``,
+the configuration block left open is aborted (nothing half-committed) and the
+exit status is :data:`SCRIPT_FAILED`. Output is plain text: no prompt echo, no
+banner, no colour.
 """
 
 from __future__ import annotations
@@ -29,9 +40,9 @@ import socket
 import stat
 import sys
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Awaitable, Callable
 
-from nan_runtime.log import reset_log_sink, set_log_sink, strip_level_prefix
+from nan_runtime.log import LogLevel, reset_log_sink, set_log_sink, strip_level_prefix
 
 from usmd_rdsh.cli.confirm import reset_web_confirmation, web_confirmation
 from usmd_rdsh.cli.store import state_directory
@@ -47,7 +58,12 @@ ATTACH_ONLY_ENV_VAR = "USMD_ATTACH_ONLY"
 SERVICE_RUN_DIR = Path("/run/usmd")
 _ANSI = re.compile(r"\x1b\[[0-9;]*m")
 _NOT_CONFIRMED = "Not confirmed: nothing was done."
+_ERROR_PREFIX = f"[{LogLevel.ERROR.value}] "
 MAX_LINE = 1 << 20
+#: Exit status of ``usmd -c`` when a line failed (argparse uses 2, "no node" 1).
+SCRIPT_FAILED = 3
+#: The prompt of a configuration block: ``node1(config-snmp)#``.
+_IN_CONFIG = "(config-"
 
 
 def socket_path() -> Path:
@@ -134,7 +150,15 @@ async def run_line(shell, line: str, confirm: bool) -> dict[str, Any]:
 
     Shared by this socket and Operate [ARCH 12.5]: the same exchange either way."""
     lines: list[str] = []
-    sink = set_log_sink(lambda text: lines.append(_ANSI.sub("", strip_level_prefix(text))))
+    errors: list[str] = []
+
+    def collect(text: str) -> None:
+        plain = _ANSI.sub("", strip_level_prefix(text))
+        lines.append(plain)
+        if text.startswith(_ERROR_PREFIX):
+            errors.append(plain)
+
+    sink = set_log_sink(collect)
     answer, confirmation = web_confirmation(confirm)
     try:
         leave = bool(await shell.execute_line(line))
@@ -142,7 +166,8 @@ async def run_line(shell, line: str, confirm: bool) -> dict[str, Any]:
         reset_web_confirmation(confirmation)
         reset_log_sink(sink)
     return {"output": lines, "prompt": shell.prompt(), "exit": leave,
-            "needs_confirm": answer.asked and not confirm}
+            "needs_confirm": answer.asked and not confirm,
+            "failed": bool(errors), "errors": errors}
 
 
 def _answers(path: Path) -> bool:
@@ -228,13 +253,61 @@ def _lines(typed: str) -> list[str]:
     return typed.splitlines() or [""]
 
 
-def run_lines(path: Path, lines: list[str], *, yes: bool) -> None:
+def _print_marked(texts: list[str], answer: dict) -> None:
+    """A script's output: its error lines carry ``% Error: ``."""
+    errors = list(answer.get("errors", []))
+    for text in texts:
+        if text in errors:
+            errors.remove(text)
+            print("% Error: " + text.removeprefix("% "))
+        else:
+            print(text)
+
+
+async def run_script(request: Callable[[dict], Awaitable[dict]], lines: list[str], *,
+                     yes: bool) -> int:
+    """``usmd -c``: the lines in one session, stopping at the first failure.
+
+    *request* sends one message of the socket's exchange (the socket itself, or
+    :func:`run_line` on a shell of this process). Returns the exit status.
+    """
+    for number, line in enumerate(lines, 1):
+        answer = await request({"line": line})
+        declined = False
+        if answer.get("needs_confirm"):
+            question = [t for t in answer.get("output", []) if t not in _CANCELLED]
+            for text in question:
+                print(text)
+            if yes:
+                answer = await request({"line": line, "confirm": True})
+                _print_marked([t for t in answer.get("output", []) if t not in question], answer)
+            else:
+                print(f"% Error: {_NOT_CONFIRMED}")
+                declined = True
+        else:
+            _print_marked(answer.get("output", []), answer)
+        if declined or answer.get("failed"):
+            print(f"% Stopped at line {number}: {line}")
+            prompt = str(answer.get("prompt", ""))
+            for _ in range(16):  # one 'abort' leaves every nested block
+                if _IN_CONFIG not in prompt:
+                    break
+                prompt = str((await request({"line": "abort"})).get("prompt", ""))
+            return SCRIPT_FAILED
+        if answer.get("exit"):
+            break
+    return 0
+
+
+def run_lines(path: Path, lines: list[str], *, yes: bool) -> int:
     """``usmd -c LINE``: the lines, in one console session, then exit."""
     client = ControlClient(path)
+
+    async def request(message: dict) -> dict:
+        return client.request(message)
+
     try:
-        for line in lines:
-            if _run(client, line, lambda: yes).get("exit"):
-                break
+        return asyncio.run(run_script(request, lines, yes=yes))
     finally:
         client.close()
 

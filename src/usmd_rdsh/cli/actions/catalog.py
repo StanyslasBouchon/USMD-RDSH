@@ -1,5 +1,6 @@
 """``show service catalog``, ``show service instances``, ``show service exposure``,
 ``show service balance``, ``show service-area summary``, ``show usd master``,
+``show usd management``,
 ``show mutation status``
 [ARCH-02 8, 11, 12]."""
 
@@ -361,6 +362,37 @@ async def show_usd_operators() -> list[dict]:
                          "node_id": node_id or "(none elected)",
                          "state": state.name if state is not None else "-",
                          "this_node": "yes" if node_id == node.node_id else ""})
+    return rows
+
+
+@action(cli="show usd management",
+        description="Management addresses of the USC and the USD, and the operator holding each",
+        permissions=[READ], cli_output=printer(lambda rows: table(rows, [
+            ("scope", "Scope"), ("address", "Address"), ("vlan", "VLAN"),
+            ("holder", "Held by"), ("holder_address", "Its address"),
+            ("this_node", "This node")]) if rows else
+            "No management address: config usc / config usd, set management-address"))
+async def show_usd_management() -> list[dict]:
+    """Each address leads to the elected operator of its scope (usd-operator,
+    usc-operator), the Active one with the smallest identifier."""
+    node = RUNTIME.node
+    if node is None:
+        return []
+    rows = []
+    for item in node.management_addresses():
+        holder = node.management_holder(item.scope)
+        record = node.tables.nodes.by_id(holder) if holder else None
+        here = node.management_host.holds(item.scope)
+        rows.append({
+            "scope": item.scope.upper(), "address": item.cidr,
+            "vlan": str(item.vlan) if item.vlan else "-",
+            "holder": holder or f"(no Active {item.scope}-operator)",
+            "holder_address": node.settings.address if holder == node.node_id
+            else record.record.address if record is not None else "-",
+            "this_node": ("holds it" if here else "elected, not held: " +
+                          (node.management_host.error or "not Active")
+                          if holder == node.node_id else ""),
+        })
     return rows
 
 
