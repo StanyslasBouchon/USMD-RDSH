@@ -158,6 +158,21 @@ usmd# show ephemeral id=3f0c
 
 `id=` (le début suffit) affiche le journal complet du travail (les 20 dernières lignes de chaque commande). Les 50 derniers travaux sont gardés, plus tous ceux encore valides. `show node events` signale aussi le début et la fin de chaque travail. Un travail coupé par l'arrêt du nœud apparaît `interrupted` et n'est pas relancé.
 
+### 5. Depuis l'interface web
+
+La page **Mutations éphémères** (menu Administration, `#/ephemeral`) fait la même chose sans fichier sur le nœud :
+
+- **Travail** : on écrit le YAML (bouton « Modèle » pour partir d'un exemple), on ouvre un fichier `.yaml` ou `.signed`, ou on colle un travail déjà signé. « Joindre des fichiers… » ajoute des fichiers à un travail YAML (512 Kio en tout). Un travail signé porte déjà les siens.
+- **Ce qu'il fera** : le nœud vérifie le travail à chaque modification et affiche son nom, ses paquets, ses fichiers et ses étapes `run` et `check`. Pour un travail signé, il affiche aussi l'identifiant, la date limite et, s'il le refuse, la raison (signature d'une autre autorité, expiré…).
+- **Exécuter** : les cibles (comme après `on`, avec des suggestions tirées des nœuds connus), le nombre de nœuds par lot, la poursuite après un échec, le délai par nœud, et la validité de la signature pour un travail YAML. Les boutons :
+  - « Signer et télécharger » (sur l'autorité) remplace le YAML par le travail signé et le télécharge (`<nom>.signed`), pour le déployer depuis un autre nœud ;
+  - « Exécuter sur ce nœud » équivaut à `execute ephemeral run` ;
+  - « Déployer » équivaut à `execute ephemeral deploy`, avec le même code.
+- **Déploiements** : chaque déploiement lancé depuis la page continue sur le nœud même si on ferme la page. On le suit nœud par nœud (en attente, en cours, réussi, échec, non exécuté), avec une barre de progression. Cliquer un nœud affiche sa sortie. Les 20 derniers déploiements restent affichés jusqu'au redémarrage du nœud.
+- **Exécutées sur ce nœud** : c'est `show ephemeral`, préparations comprises. Cliquer une ligne affiche le journal.
+
+Sur un nœud qui n'est pas l'autorité, on colle un travail signé : un YAML ne peut pas y être exécuté. Droits : la lecture suffit pour consulter. Signer, exécuter et déployer demandent `usmd:write`, car un jeton web n'a jamais `api:manage`. Sur l'autorité, `run` et `deploy` signaient déjà un YAML avec ce même droit.
+
 ---
 
 ## 3. Exemples
@@ -298,8 +313,9 @@ Un nœud d'une version antérieure refuse un fichier de service qui contient des
 | `execute ephemeral deploy file= targets= [batch=] [keep_going=] [timeout=]` | `usmd:write`, operator élu | Déploie par lots |
 | `execute ephemeral run file=` | `usmd:write` | Exécute ici |
 | `show ephemeral [id=]` | `usmd:read` | Historique, ou un travail avec son journal |
+| Page web **Mutations éphémères** (`/web/ephemeral`) | `usmd:read`, `usmd:write` pour agir | Vérifier, signer (autorité), exécuter, déployer et suivre |
 | `config preparation` → `edit <nom>` → `set job-file`, `set files` | autorité | Une préparation |
 | `config mutation` → `edit <nom>` → `set prepare a b` | autorité | Préparations de la mutation, dans l'ordre |
 | `show mutation status` | `usmd:read` | Dont l'état des préparations de la mutation hébergée |
 
-Côté protocole, le transport est Operate (NCP 0x0016) : requête JSON `{"ephemeral": {"start": <signé>}}` puis `{"ephemeral": {"status": <id>}}`, réponse `{"job": {id, name, origin, started, status, duration, log}}` ou `{"error": …}`. Forme signée : `"USMD-EPHEMERAL-1"` ‖ string nom ‖ identifiant (16 o) ‖ u64 émission (ms) ‖ u64 expiration (ms) ‖ u32 longueur ‖ YAML, puis la signature Ed25519 (64 o), le tout en base64url. Le préfixe empêche qu'une signature de l'autorité passe pour un autre objet signé de la même clé. Une préparation est un document `prepare: <nom>` du fichier de service signé, identifiée sur le nœud par les 16 premiers octets de SHA-256(`"USMD-PREPARE-1|" ‖ mutation ‖ "|" ‖ document en YAML trié`). Code : `node/ephemeral.py` (`preparations`, `EphemeralHost.prepare`), `cli/actions/ephemeral.py`, `node/services.py` (`packages`), `cli/bridge.py` (`_preparation`), `Node.prepare_mutation` ; tests `tests/test_ephemeral.py`.
+Côté protocole, le transport est Operate (NCP 0x0016) : requête JSON `{"ephemeral": {"start": <signé>}}` puis `{"ephemeral": {"status": <id>}}`, réponse `{"job": {id, name, origin, started, status, duration, log}}` ou `{"error": …}`. Forme signée : `"USMD-EPHEMERAL-1"` ‖ string nom ‖ identifiant (16 o) ‖ u64 émission (ms) ‖ u64 expiration (ms) ‖ u32 longueur ‖ YAML, puis la signature Ed25519 (64 o), le tout en base64url. Le préfixe empêche qu'une signature de l'autorité passe pour un autre objet signé de la même clé. Une préparation est un document `prepare: <nom>` du fichier de service signé, identifiée sur le nœud par les 16 premiers octets de SHA-256(`"USMD-PREPARE-1|" ‖ mutation ‖ "|" ‖ document en YAML trié`). Code : `node/ephemeral.py` (`preparations`, `EphemeralHost.prepare`), `cli/actions/ephemeral.py` (`deploy`, partagé avec la page web), `web/ephemeral.py` et `web/static/ephemeral.js` (la page), `node/services.py` (`packages`), `cli/bridge.py` (`_preparation`), `Node.prepare_mutation` ; tests `tests/test_ephemeral.py`.

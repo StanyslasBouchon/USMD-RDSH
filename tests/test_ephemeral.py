@@ -299,3 +299,92 @@ def test_new_packages_install_on_update_without_an_update_sequence(authority, tm
     again = node.signed.mutations["frontal"]
     assert asyncio.run(node.apply_mutation_update("frontal", again))
     assert marks.read_text() == "Ijq"
+
+
+# -- the Ephemeral mutations page of the web interface -------------------------------------
+
+
+def test_web_page_checks_signs_runs_and_deploys(node, tmp_path, monkeypatch):
+    import base64
+    import json
+    from types import SimpleNamespace
+
+    from usmd_rdsh.cli import operate
+    from usmd_rdsh.cli.actions import ephemeral as actions
+    from usmd_rdsh.cli.shell import ShellFactory
+    from usmd_rdsh.cli.store import ConfigStore, TokenStore
+    from usmd_rdsh.web.server import WebRouter
+
+    monkeypatch.setenv("USMD_STATE_DIR", str(tmp_path))
+    RUNTIME.config_store = ConfigStore()
+    RUNTIME.tokens = TokenStore()
+    router = WebRouter(ShellFactory())
+    admin = RUNTIME.tokens.mint("adm", "admin").plaintext
+    monitor = RUNTIME.tokens.mint("mon", "monitor").plaintext
+    marks = tmp_path / "marks"
+    code = (f"import os; open(r'{marks}','a').write("
+            "open(os.path.join(os.environ['USMD_FILES_DIR'],'note.txt')).read())")
+    text = yaml.safe_dump({"name": "page", "run": [{"command": _py(code)}]})
+    files = [{"name": "note.txt", "content": base64.b64encode(b"hi").decode()}]
+
+    async def call(method, path, body=None, token=admin):
+        return await router.handle(method, path, {"Authorization": f"Bearer {token}"},
+                                   json.dumps(body).encode() if body is not None else b"")
+
+    async def wait_job(job_id):
+        while True:
+            got = await call("GET", f"/web/ephemeral?id={job_id}")
+            if got.body["status"] != "running":
+                return got.body
+            await asyncio.sleep(0.05)
+
+    targets = [SimpleNamespace(node_id="N1", address="10.0.0.1"),
+               SimpleNamespace(node_id="N2", address="10.0.0.2")]
+
+    async def resolve(_text):
+        return targets
+
+    async def send(_target, _session, request):
+        return host_of(node).answer(request["ephemeral"], "operator")
+
+    monkeypatch.setattr(actions, "resolve_targets", resolve)
+    monkeypatch.setattr(operate.FLEET, "send", send)
+
+    async def scenario():
+        checked = await call("POST", "/web/ephemeral", {"action": "check", "job": text,
+                                                        "files": files})
+        assert checked.status == 200, checked.body
+        assert checked.body["files"] == ["note.txt"] and not checked.body["signed"]
+        assert (await call("POST", "/web/ephemeral", {"action": "sign", "job": text},
+                           monitor)).status == 403
+        assert (await call("POST", "/web/ephemeral", {"action": "run", "job": text},
+                           monitor)).status == 403
+        signed = await call("POST", "/web/ephemeral", {"action": "sign", "job": text,
+                                                       "files": files})
+        assert signed.status == 200, signed.body
+        again = await call("POST", "/web/ephemeral", {"action": "check",
+                                                      "job": signed.body["text"]})
+        assert again.body["valid"] and again.body["id"] == signed.body["id"]
+        bad = await call("POST", "/web/ephemeral", {"action": "check", "job": "name: x\n"})
+        assert bad.status == 422
+        ran = await call("POST", "/web/ephemeral", {"action": "run",
+                                                    "job": signed.body["text"]})
+        assert ran.status == 200, ran.body
+        assert (await wait_job(ran.body["id"]))["status"] == "succeeded"
+        page = await call("GET", "/web/ephemeral", token=monitor)
+        assert page.body["authority"] and not page.body["can_write"]
+        assert [j["name"] for j in page.body["jobs"]] == ["page"]
+        # A YAML job is signed on the spot (authority), then deployed batch by batch.
+        started = await call("POST", "/web/ephemeral", {"action": "deploy", "job": text,
+                                                        "files": files, "batch": 1})
+        assert started.status == 200, started.body
+        assert [n["status"] for n in started.body["nodes"]] == ["waiting", "waiting"]
+        while True:
+            deploys = (await call("GET", "/web/ephemeral")).body["deploys"]
+            if deploys[0]["status"] == "done":
+                return deploys[0]
+            await asyncio.sleep(0.05)
+
+    deployed = asyncio.run(scenario())
+    assert [n["status"] for n in deployed["nodes"]] == ["succeeded", "succeeded"]
+    assert marks.read_text() == "hihi"  # the page's run, then the deployed job once

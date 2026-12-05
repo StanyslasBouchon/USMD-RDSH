@@ -2,6 +2,7 @@
 
     GET  /                       the single-page dashboard (static/index.html)
     GET  /static/capture.js      its Capture tab (packet list, field tree, bytes)
+    GET  /static/ephemeral.js    its Ephemeral mutations page
     *    /api/v1/...             nan_actions' token API: every action, as JSON
     POST /web/cli                one console line, run as the token's holder
                                  (a line ending in ``?`` lists what may follow)
@@ -16,6 +17,9 @@
                                  authority; GET reads one a service names
     GET  /web/shows              every ``show`` of the console and its inputs;
                                  POST runs one (web/shows.py)
+    GET  /web/ephemeral          the Ephemeral mutations page: jobs run here and
+                                 deploys; POST checks, signs, runs or deploys one
+                                 (web/ephemeral.py)
     GET  /web/capture            captured frames after ``since`` matching ``filter``;
                                  ``wait`` seconds of long poll for new ones
     GET  /web/capture/<n>        one frame: its field tree and its bytes
@@ -60,7 +64,7 @@ from nan_actions.views.errors import ViewError
 
 from usmd_rdsh.cli import operate
 from usmd_rdsh.cli.confirm import reset_web_confirmation, web_confirmation
-from usmd_rdsh.web import config_forms, service_files, shows
+from usmd_rdsh.web import config_forms, ephemeral, service_files, shows
 from usmd_rdsh.cli.permissions import READ, WRITE
 from usmd_rdsh.cli.runtime import RUNTIME
 from usmd_rdsh.node.capture import CAPTURE, FilterError, compile_filter, field_names
@@ -147,9 +151,10 @@ class WebRouter:
             return await self._api.handle(method, path, headers, body, client=client)
         if route in ("/", "/index.html") and method == "GET":
             return self._page()
-        if route == "/static/capture.js" and method == "GET":
-            script = resources.files("usmd_rdsh.web").joinpath("static/capture.js").read_bytes()
-            return PageResponse(200, script, "text/javascript; charset=utf-8")
+        if route in ("/static/capture.js", "/static/ephemeral.js") and method == "GET":
+            script = resources.files("usmd_rdsh.web").joinpath(route.lstrip("/")).read_bytes()
+            return PageResponse(200, script, "text/javascript; charset=utf-8",
+                                {"Cache-Control": "no-cache"})  # fresh after an upgrade
         if route == "/web/login" and method == "POST":
             return self._login(body, client)
         if route == "/web/login" and method == "GET":
@@ -180,6 +185,8 @@ class WebRouter:
                 return self._service_files(actor, method, body, urlsplit(path).query)
             if route == "/web/shows":
                 return await self._shows(actor, method, body)
+            if route == "/web/ephemeral":
+                return await self._ephemeral(actor, method, body, urlsplit(path).query)
             if route.startswith("/web/capture"):
                 return await self._capture(actor, method, route, urlsplit(path).query)
         return ApiResponse.error(404, "not_found", "Nothing is served here.")
@@ -355,6 +362,17 @@ class WebRouter:
             return ApiResponse.error(422, "invalid_input", str(exc))
         log.info("[WEB] %s uploaded %s (%d bytes)", actor.username, saved["path"], saved["size"])
         return ApiResponse(200, saved)
+
+    @staticmethod
+    async def _ephemeral(actor: ActionActor, method: str, body: bytes,
+                         query: str) -> ApiResponse:
+        """The Ephemeral mutations page (web/ephemeral.py)."""
+        try:
+            request = json.loads(body) if method == "POST" else None
+        except ValueError:
+            return ApiResponse.error(400, "bad_request", "Send a JSON object.")
+        params = {k: v[-1] for k, v in parse_qs(query).items()}
+        return await ephemeral.handle(actor, method, request, params)
 
     @staticmethod
     async def _shows(actor: ActionActor, method: str, body: bytes) -> ApiResponse:

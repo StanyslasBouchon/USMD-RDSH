@@ -254,6 +254,39 @@ kbd { display: inline-flex; align-items: center; height: 20px; padding: 0 6px; b
 .page { animation: fadein .25s ease; }
 @keyframes fadein { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
 
+/* ---- Ephemeral mutations ---------------------------------------------- */
+.eph-grid { grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); align-items: start; }
+.stack-sm { display: grid; gap: 10px; }
+.eph-text { width: 100%; height: min(58vh, 560px); min-height: 260px; resize: vertical; padding: 12px 14px; border-radius: 10px;
+  border: 1px solid var(--term-line); background: var(--term-bg); color: var(--term-text); font: 13px/1.55 var(--mono);
+  tab-size: 2; white-space: pre; }
+.eph-text.signed { white-space: pre-wrap; word-break: break-all; }
+.eph-text:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 20%, transparent); }
+.eph-files { display: flex; gap: 8px; align-items: flex-start; }
+.eph-files .chips { flex: 1; cursor: default; background: transparent; }
+.eph-form { display: grid; grid-template-columns: minmax(110px, max-content) minmax(0, 1fr); gap: 12px 18px; align-items: start; }
+.eph-form > label { font: 600 13px var(--mono); padding-top: 9px; }
+.eph-form .help { color: var(--muted); font-size: 12.5px; margin-top: 5px; }
+.eph-form label.eph-check { font: inherit; display: flex; gap: 8px; align-items: center; }
+.eph-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.eph-actions .spacer { flex: 1; }
+.eph-steps { margin: 0; padding-left: 18px; display: grid; gap: 4px; }
+.eph-steps code, #eph-check dd code { font: 12.5px var(--mono); overflow-wrap: anywhere; }
+.eph-bad { border-color: color-mix(in srgb, var(--bad) 40%, var(--line)); background: var(--bad-soft); margin-top: 12px; }
+.eph-log { margin: 0; max-height: 360px; overflow: auto; padding: 12px 14px; border-radius: 10px; background: var(--term-bg);
+  color: var(--term-text); font: 12.5px/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+tr.eph-detail td { white-space: normal; background: var(--panel-2); padding-top: 4px; }
+tr.on { background: var(--panel-2); }
+.eph-deploy { padding: 16px 20px; border-bottom: 1px solid var(--line-2); display: grid; gap: 10px; }
+.eph-deploy:last-child { border-bottom: 0; }
+.eph-deploy-head { display: flex; gap: 12px; justify-content: space-between; align-items: flex-start; flex-wrap: wrap; }
+.eph-deploy-head .muted { font-size: 12.5px; margin-top: 2px; }
+.eph-deploy .table-wrap { border: 1px solid var(--line-2); border-radius: 10px; }
+.eph-bar { height: 6px; border-radius: 99px; background: var(--bg-sub); overflow: hidden; }
+.eph-bar i { display: block; height: 100%; background: var(--ok); transition: width .3s; }
+.eph-bar i.bad { background: var(--bad); }
+@media (max-width: 1100px) { .eph-grid { grid-template-columns: minmax(0, 1fr); } }
+
 /* ---- Cards ------------------------------------------------------------ */
 .grid { display: grid; gap: 18px; }
 .grid.cols-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -847,6 +880,63 @@ body.readonly .write-only { display: none !important; }
         </div>
       </section>
 
+      <!-- Ephemeral mutations (static/ephemeral.js) -->
+      <section data-page="ephemeral" class="page stack-lg hidden" id="page-ephemeral">
+        <div class="grid eph-grid">
+          <div class="card">
+            <div class="card-head"><div class="t"><h3>Travail</h3><p>Un document YAML (name, packages, files, run, check), ou un travail déjà signé</p></div>
+              <span id="eph-state"></span>
+              <button class="btn sm" id="eph-template" type="button">Modèle</button>
+              <button class="btn sm" id="eph-open" type="button">Ouvrir un fichier…</button></div>
+            <div class="card-body stack-sm">
+              <textarea class="eph-text" id="eph-text" spellcheck="false" autocomplete="off" aria-label="Travail"></textarea>
+              <div class="eph-files"><div class="chips disabled" id="eph-files"></div>
+                <button class="btn sm" id="eph-attach" type="button">Joindre des fichiers…</button></div>
+            </div>
+          </div>
+          <div class="stack-lg">
+            <div class="card">
+              <div class="card-head"><div class="t"><h3>Ce qu'il fera</h3><p>Vérifié par le nœud à chaque modification</p></div></div>
+              <div class="card-body" id="eph-check"></div>
+            </div>
+            <div class="card">
+              <div class="card-head"><div class="t"><h3>Exécuter</h3><p>Une seule fois par nœud, même rejoué</p></div></div>
+              <div class="card-body eph-form">
+                <label for="eph-targets">Cibles</label>
+                <div><input class="field-input mono" id="eph-targets" list="eph-targets-list" value="all" autocomplete="off">
+                  <datalist id="eph-targets-list"></datalist>
+                  <p class="help">Comme après <code>on</code> : all, mutation &lt;nom&gt;, usd &lt;USDN&gt;, area &lt;nom&gt;, node &lt;id&gt;, role &lt;rôle&gt;</p></div>
+                <label for="eph-batch">Nœuds à la fois</label>
+                <div><input class="field-input" id="eph-batch" type="number" min="0" value="1">
+                  <p class="help">Le lot suivant part quand celui-ci a réussi ; 0 : tous à la fois</p></div>
+                <label for="eph-keep">Après un échec</label>
+                <label class="eph-check"><input type="checkbox" id="eph-keep"> continuer avec les lots suivants</label>
+                <label for="eph-timeout">Délai par nœud</label>
+                <div><input class="field-input" id="eph-timeout" type="number" min="10" value="1800"><p class="help">Secondes</p></div>
+                <label for="eph-validity" id="eph-validity-label">Validité</label>
+                <div id="eph-validity-row"><input class="field-input" id="eph-validity" type="number" min="1" max="10080" value="60">
+                  <p class="help">Minutes pendant lesquelles les nœuds l'acceptent, à la signature</p></div>
+              </div>
+              <div class="card-foot eph-actions">
+                <button class="btn" id="eph-sign" type="button">Signer et télécharger</button>
+                <span class="spacer"></span>
+                <button class="btn" id="eph-run" type="button">Exécuter sur ce nœud</button>
+                <button class="btn primary" id="eph-deploy" type="button">Déployer</button>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="card hidden" id="eph-deploys-card">
+          <div class="card-head"><div class="t"><h3>Déploiements</h3><p>Lancés depuis cette page, suivis nœud par nœud ; cliquer un nœud affiche sa sortie</p></div></div>
+          <div id="eph-deploys"></div>
+        </div>
+        <div class="card">
+          <div class="card-head"><div class="t"><h3>Exécutées sur ce nœud <span class="count" id="eph-jobs-count">0</span></h3>
+            <p>Mutations éphémères et préparations de mutation ; cliquer une ligne affiche sa sortie</p></div></div>
+          <div class="table-wrap" id="eph-jobs"></div>
+        </div>
+      </section>
+
       <!-- Logs -->
       <section data-page="logs" class="page hidden">
         <div class="card">
@@ -947,6 +1037,7 @@ body.readonly .write-only { display: none !important; }
   <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 3l8 3v6c0 4.5-3.4 8.3-8 9-4.6-.7-8-4.5-8-9V6l8-3z"/></symbol>
   <symbol id="i-enter" viewBox="0 0 24 24"><path d="M9 10l-5 5 5 5"/><path d="M20 4v7a4 4 0 0 1-4 4H4"/></symbol>
   <symbol id="i-pause" viewBox="0 0 24 24"><path d="M9 5v14M15 5v14"/></symbol>
+  <symbol id="i-zap" viewBox="0 0 24 24"><path d="M13 2.5L4.5 13.5H12l-1 8 8.5-11H12l1-8z"/></symbol>
   <symbol id="i-table" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M3 9.5h18M3 14.5h18M9.5 9.5V20"/></symbol>
 </svg>
 
@@ -1070,6 +1161,7 @@ const PAGES = {
   capture: { title: "Capture", icon: "activity", group: "Supervision", sub: "Trames NNDP, NCP et SP en direct, filtres à la Wireshark" },
   shows: { title: "Commandes show", icon: "table", group: "Supervision", sub: "Chaque commande show de la console, en tableaux" },
   config: { title: "Configuration", icon: "sliders", group: "Administration", sub: "Arbre de configuration du nœud" },
+  ephemeral: { title: "Mutations éphémères", icon: "zap", group: "Administration", sub: "Travaux ponctuels signés : une fois par nœud, lot par lot" },
   logs: { title: "Journaux", icon: "list", group: "Administration", sub: "200 derniers messages du nœud" },
   console: { title: "Console", icon: "terminal", group: "Administration", sub: "Ligne de commande, comme sur le nœud" },
 };
@@ -1110,6 +1202,7 @@ function showPage(name) {
   if (changed) window.scrollTo({ top: 0 });
   if (name === "console") setTimeout(() => $("cmd").focus(), 0);
   if (name === "capture") capture.activate(); else capture.deactivate();
+  if (name === "ephemeral") ephActivate(); else ephDeactivate();
 }
 
 function buildNav() {
@@ -2894,5 +2987,6 @@ fetch("/web/login").then(r => r.json()).then(d => {
 }).catch(() => {});
 if (token) start(); else { $("login").classList.remove("hidden"); setLoginMode("token"); }
 </script>
+<script src="/static/ephemeral.js"></script>
 </body>
 </html>

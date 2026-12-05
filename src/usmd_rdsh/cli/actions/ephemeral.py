@@ -159,18 +159,77 @@ class DeployInput(BaseModel):
 
 
 async def _on_node(fleet, target, session: int, job: EphemeralMutation,
-                   deadline: float) -> dict:
+                   deadline: float, row: dict) -> dict:
+    """The job on one node; *row* follows its log while it runs."""
     answer = await fleet.send(target, session, {"ephemeral": {"start": job.text()}})
     while "error" not in answer and answer.get("job", {}).get("status") == "running":
+        row["log"] = answer["job"].get("log", row["log"])
         if time.monotonic() > deadline:
-            return {"status": "timeout", "log": ["still running when the deploy gave up"]}
+            return {"status": "timeout", "log": [*row["log"],
+                                                 "still running when the deploy gave up"]}
         await asyncio.sleep(POLL_S)
         answer = await fleet.send(target, session, {"ephemeral": {"status": job.id}})
         if answer.get("error") == "no answer":  # busy or lost: ask again
-            answer = {"job": {"status": "running"}}
+            answer = {"job": {"status": "running", "log": row["log"]}}
     if "error" in answer:
         return {"status": "error", "log": [answer["error"]]}
     return answer["job"]
+
+
+async def resolve_targets(text: str) -> list:
+    """The nodes *text* designates, as after 'on' (elected operator)."""
+    # pylint: disable=import-outside-toplevel
+    from usmd_rdsh.cli.operate import FLEET, OperateError, parse_targets
+
+    try:
+        selectors, rest = parse_targets(text)
+        if not selectors or rest:
+            raise OperateError("targets: all, node <id|address>, usd <USDN>, mutation <name>, "
+                               "area <name>, state <state>, role <role>")
+        targets = await FLEET.resolve(selectors)
+    except OperateError as exc:
+        raise SdkError(str(exc)) from exc
+    if not targets:
+        raise SdkError("no node matches the targets")
+    return targets
+
+
+def waiting_rows(targets: list) -> list[dict]:
+    """One row per target, before the deploy reaches it."""
+    return [{"node_id": t.node_id, "address": t.address, "status": "waiting",
+             "duration": "", "log": []} for t in targets]
+
+
+async def deploy(job: EphemeralMutation, targets: list, rows: list[dict], *,  # pylint: disable=too-many-arguments
+                 batch: int = 1, keep_going: bool = False, timeout: int = 1800,
+                 say=emit) -> None:
+    """*job* on *targets*, batch by batch; *rows* (``waiting_rows``) change in place:
+    waiting, running, then the result, or 'not run' after a failure."""
+    # pylint: disable=import-outside-toplevel
+    from usmd_rdsh.cli.operate import FLEET
+
+    size = batch or len(targets)
+    session = secrets.randbits(64) or 1
+    stopped = False
+    for start in range(0, len(targets), size):
+        chunk = list(zip(targets[start:start + size], rows[start:start + size]))
+        if stopped:
+            for _, row in chunk:
+                row["status"] = "not run"
+            continue
+        say(f"Batch {start // size + 1}/{-(-len(targets) // size)}: "
+            f"{', '.join(t.node_id for t, _ in chunk)}")
+        for _, row in chunk:
+            row["status"] = "running"
+        deadline = time.monotonic() + timeout
+        results = await asyncio.gather(*(_on_node(FLEET, t, session, job, deadline, row)
+                                         for t, row in chunk))
+        for (target, row), result in zip(chunk, results):
+            row.update(status=result.get("status", "error"),
+                       duration=result.get("duration", ""), log=result.get("log", []))
+            say(f"  {target.node_id}: {row['status']}")
+            if row["status"] != "succeeded" and not keep_going:
+                stopped = True
 
 
 def _deploy_output(r: dict) -> str:
@@ -189,42 +248,11 @@ def _deploy_output(r: dict) -> str:
         cli_confirm="Run this ephemeral mutation on '{targets}', {batch} node(s) at a time?",
         cli_output=printer(_deploy_output))
 async def execute_ephemeral_deploy(data: DeployInput) -> dict:
-    # pylint: disable=import-outside-toplevel
-    from usmd_rdsh.cli.operate import FLEET, OperateError, parse_targets
-
     job = load(data.file)
-    try:
-        selectors, rest = parse_targets(data.targets)
-        if not selectors or rest:
-            raise OperateError("targets: all, node <id|address>, usd <USDN>, mutation <name>, "
-                               "area <name>, state <state>, role <role>")
-        targets = await FLEET.resolve(selectors)
-    except OperateError as exc:
-        raise SdkError(str(exc)) from exc
-    if not targets:
-        raise SdkError("no node matches the targets")
-    size = data.batch or len(targets)
-    batches = [targets[i:i + size] for i in range(0, len(targets), size)]
-    session = secrets.randbits(64) or 1
-    rows: list[dict] = []
-    stopped = False
-    for number, chunk in enumerate(batches, 1):
-        if stopped:
-            rows += [{"node_id": t.node_id, "address": t.address, "status": "not run",
-                      "duration": "", "log": []} for t in chunk]
-            continue
-        emit(f"Batch {number}/{len(batches)}: {', '.join(t.node_id for t in chunk)}")
-        deadline = time.monotonic() + data.timeout
-        results = await asyncio.gather(*(_on_node(FLEET, t, session, job, deadline)
-                                         for t in chunk))
-        for target, result in zip(chunk, results):
-            status = result.get("status", "error")
-            emit(f"  {target.node_id}: {status}")
-            rows.append({"node_id": target.node_id, "address": target.address,
-                         "status": status, "duration": result.get("duration", ""),
-                         "log": result.get("log", [])})
-            if status != "succeeded" and not data.keep_going:
-                stopped = True
+    targets = await resolve_targets(data.targets)
+    rows = waiting_rows(targets)
+    await deploy(job, targets, rows, batch=data.batch, keep_going=data.keep_going,
+                 timeout=data.timeout)
     return {"name": job.name, "id": job.id, "nodes": rows}
 
 

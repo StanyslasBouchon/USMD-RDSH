@@ -174,25 +174,33 @@ def preparation_document(name: str, text: str) -> dict:
 
 def attach_files(text: str, paths: list[str]) -> str:
     """The job with these files added to its ``files`` (base name -> base64)."""
-    if not paths:
+    contents: list[tuple[str, bytes]] = []
+    for item in paths:
+        path = Path(item).expanduser()
+        try:
+            contents.append((path.name, path.read_bytes()))
+        except OSError as exc:
+            raise EphemeralError(f"cannot read {path}: {exc}") from exc
+    return attach_contents(text, contents)
+
+
+def attach_contents(text: str, contents: list[tuple[str, bytes]]) -> str:
+    """The job with these (name, content) files added to its ``files``."""
+    if not contents:
         return text
     documents = [d for d in load_yaml_stream(text) if d is not None]
     if len(documents) != 1 or not isinstance(documents[0], dict):
         raise EphemeralError("an ephemeral mutation is one YAML document")
     document = documents[0]
     files = dict(document.get("files") or {})
-    for item in paths:
-        path = Path(item).expanduser()
+    for raw_name, content in contents:
         try:
-            name = check_file_name(path.name)
+            name = check_file_name(raw_name)
         except ServiceFileError as exc:
             raise EphemeralError(str(exc)) from exc
         if name in files:
             raise EphemeralError(f"two files are named '{name}'")
-        try:
-            files[name] = base64.b64encode(path.read_bytes()).decode("ascii")
-        except OSError as exc:
-            raise EphemeralError(f"cannot read {path}: {exc}") from exc
+        files[name] = base64.b64encode(content).decode("ascii")
     document["files"] = files
     return yaml.safe_dump(document, sort_keys=False, allow_unicode=True)
 
