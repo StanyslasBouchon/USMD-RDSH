@@ -57,7 +57,9 @@ from usmd_rdsh.node.ncp.codec import (
 from usmd_rdsh.node.ncp.transport import NcpRemoteError, NcpTimeout, NcpTransport
 from usmd_rdsh.node.nndp import Neighbor, NndpHooks, NndpService
 from usmd_rdsh.node import balance
-from usmd_rdsh.node.balance import BalanceHost, Plan, Served
+from usmd_rdsh.node.balance import BalanceHost, Plan, Served, VlanLinks
+from usmd_rdsh.node import management as mgmt
+from usmd_rdsh.node.management import ManagementHost
 from usmd_rdsh.node.raft import (
     Raft,
     assign_record,
@@ -227,8 +229,15 @@ class Node(NcpHandlers):  # pylint: disable=too-many-instance-attributes,too-man
         self._adverts: asyncio.DatagramTransport | None = None
         self.balance_status: dict[tuple[int, str], int] = {}  # (service id, node) -> status
         self._balance_default: tuple[str, str] | None = None  # (address, its interface)
-        self.balancer = BalanceHost(on_change=self._save_balance)
+        #: VLAN sub-interfaces, shared by the balance VIPs and the management addresses.
+        self.vlan_links = VlanLinks()
+        self.balancer = BalanceHost(on_change=self._save_balance, links=self.vlan_links)
         self.balancer.adopt(state_dir.read_json("balance.json", default=None) or [])
+        #: Management addresses of the USC and the USD, held by their elected operator.
+        self.management_host = ManagementHost(on_change=self._save_management,
+                                              links=self.vlan_links)
+        self.management_host.adopt(
+            state_dir.read_json("management-addresses.json", default=None) or [])
         # Operate [ARCH 12.5]: the console answering an operator, set by the CLI:
         # (origin, sender key, session, JSON) -> JSON.
         self.operate_handler = None
@@ -449,6 +458,7 @@ class Node(NcpHandlers):  # pylint: disable=too-many-instance-attributes,too-man
         if self._adverts is not None:
             self._adverts.close()
             self._adverts = None
+        self.management_host.stop()  # the next operator takes the management addresses
         await self.stop_sp()
 
     async def _start_ncp(self) -> None:
@@ -1504,6 +1514,7 @@ class Node(NcpHandlers):  # pylint: disable=too-many-instance-attributes,too-man
             self.event(f"Operator roles of this node: {names}", logging.WARNING)
             if self.token is not None and self.tables.nodes.get(self.key) is not None:
                 self.publish_record()
+        self.refresh_management()
 
     def _serving(self, node_id: str) -> bool:
         if node_id == self.node_id:
@@ -1511,6 +1522,54 @@ class Node(NcpHandlers):  # pylint: disable=too-many-instance-attributes,too-man
         key = self.node_key(node_id)
         return key is not None and self.peer_state(key) == State.ACTIVE and \
             not self.tables.exclusions.is_excluded(key)
+
+    # ------------------------------------------------------------------
+    # Management addresses: the USC's and the USD's lead to their operator
+    # ------------------------------------------------------------------
+
+    #: Scope of a management address -> the elected role that holds it.
+    MANAGEMENT_ROLES = {"usd": Role.USD_OPERATOR, "usc": Role.USC_OPERATOR}
+
+    def management_addresses(self) -> list[mgmt.Management]:
+        """The management addresses the USD properties in force carry."""
+        usd = self.signed.usd
+        if usd is None:
+            return []
+        found = (mgmt.from_parameters(usd.parameters, scope)
+                 for scope in self.MANAGEMENT_ROLES)
+        return [m for m in found if m is not None]
+
+    def management_holder(self, scope: str) -> str | None:
+        """The node that holds *scope*'s management address: among the elected
+        operators of its role that are Active, the smallest identifier. Every node
+        computes it alike from the master's table of operators."""
+        serving = [n for n in self.operator_ids(self.MANAGEMENT_ROLES[scope]) if self._serving(n)]
+        return min(serving, default=None)
+
+    def management_plans(self) -> list[mgmt.Plan]:
+        """The management addresses this node holds now."""
+        if self.state != State.ACTIVE:
+            return []
+        return [mgmt.Plan(m.scope, m.cidr, self.balance_interface(), m.vlan)
+                for m in self.management_addresses()
+                if self.management_holder(m.scope) == self.node_id]
+
+    def refresh_management(self) -> None:
+        before = {p.scope for p in self.management_host.plans}
+        self.management_host.update(self.management_plans())
+        after = {p.scope for p in self.management_host.plans}
+        for scope in sorted(after - before):
+            self.event(f"This node holds the {scope.upper()} management address "
+                       f"({self.management_address_of(scope)})", logging.WARNING)
+        for scope in sorted(before - after):
+            self.event(f"This node released the {scope.upper()} management address",
+                       logging.WARNING)
+
+    def management_address_of(self, scope: str) -> str:
+        return next((m.cidr for m in self.management_addresses() if m.scope == scope), "")
+
+    def _save_management(self, held: list[dict]) -> None:
+        self.state_dir.write_json(held, "management-addresses.json")
 
     # ------------------------------------------------------------------
     # Balance VIPs: one owner per service, elected by the master (extension)
@@ -1785,6 +1844,7 @@ class Node(NcpHandlers):  # pylint: disable=too-many-instance-attributes,too-man
             if self.balance_holding():
                 await self.poll_balance()
             self.refresh_balance()
+            self.refresh_management()
             for service_id, epoch in list(self.balance_takeover.items()):
                 if self.balance_epoch.get(service_id) == epoch:
                     self._soon(self.ratify_takeover(service_id, epoch))  # not ratified yet

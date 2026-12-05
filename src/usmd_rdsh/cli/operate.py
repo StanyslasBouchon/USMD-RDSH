@@ -174,16 +174,6 @@ class OperateServer:
             audit.warning("[OPERATE] Operator form from %s: '%s'%s", who, form.get("path"),
                           f" [{form.get('key')}]" if form.get("key") else "")
             return await config_forms.apply(actor, form)
-        if "ephemeral" in request:
-            # Signed by the USC authority, checked by the node: the operator
-            # only carries it (usmd_rdsh.node.ephemeral).
-            from usmd_rdsh.node.ephemeral import host_of  # pylint: disable=import-outside-toplevel
-
-            if RUNTIME.node is None:
-                return {"error": "the node is not running"}
-            if isinstance(request["ephemeral"], dict) and "start" in request["ephemeral"]:
-                audit.warning("[OPERATE] Ephemeral mutation from %s", who)
-            return host_of(RUNTIME.node).answer(request["ephemeral"], who)
         shell = self._shell(who, sender, session)
         if "complete" in request:
             return {"candidates": await shell.completions_async(str(request["complete"]))}

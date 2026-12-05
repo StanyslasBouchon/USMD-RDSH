@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import logging
 import time
 
@@ -40,6 +41,8 @@ async def show_usd_parameters() -> list[dict]:
     rows = []
     for code, (name, default, low, high) in USD_PARAMETERS.items():
         value = parameter(usd, code)
+        if value is not None and code in (0x0016, 0x0019):  # management addresses
+            value = ipaddress.IPv4Address(value)
         rows.append({"code": f"0x{code:04X}", "name": name.replace("_", "-"),
                      "value": "" if value is None else str(value),
                      "default": "" if default is None else str(default),

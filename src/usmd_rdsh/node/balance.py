@@ -11,7 +11,8 @@ The owner, and only it:
 
 - puts the VIP on its physical interface (``system service-host
   balance-interface``, by default the one holding the node's address), or on
-  that interface's VLAN sub-interface ``<interface>.<vlan>``, created if needed;
+  that interface's VLAN sub-interface ``<interface>.<vlan>``, created if needed
+  and shared with the node's management addresses (:class:`VlanLinks`);
 - announces it with gratuitous ARP, so that the switch and the clients move
   to it at once after a failover;
 - spreads the new connections over the instances that take clients (Active,
@@ -357,9 +358,64 @@ class System:
 
 
 @dataclass
+class VlanLinks:
+    """VLAN sub-interfaces ``<interface>.<vlan>`` shared by the addresses on them
+    (balance VIPs, management addresses): created for the first address, deleted
+    after the last, and only when this node created it (one that existed stays).
+    One per node, given to every host that puts addresses on a VLAN."""
+
+    users: dict[str, set[str]] = field(default_factory=dict)  # device -> users
+    created: set[str] = field(default_factory=set)  # devices this node created
+
+    def acquire(self, system: System, interface: str, vlan: int, user: str) -> str:
+        """*user* needs ``<interface>.<vlan>`` up: "" when it is, else the error."""
+        device = f"{interface}.{vlan}"
+        if len(device) > IFNAMSIZ:
+            return f"{device}: an interface name has at most {IFNAMSIZ} characters"
+        if not self.users.get(device):
+            problem = system.run(["ip", "link", "add", "link", interface, "name", device,
+                                  "type", "vlan", "id", str(vlan)], None)
+            if problem and "exists" not in problem:
+                return f"VLAN {vlan} on {interface}: {problem}"
+            if not problem:
+                self.created.add(device)
+            problem = system.run(["ip", "link", "set", device, "up"], None)
+            if problem:
+                self._delete(system, device)
+                return f"{device} up: {problem}"
+        self.users.setdefault(device, set()).add(user)
+        return ""
+
+    def release(self, system: System, device: str, user: str) -> str:
+        """*user* no longer needs *device*: deleted when it was the last and this
+        node created it. "" or the error."""
+        users = self.users.get(device, set())
+        users.discard(user)
+        if users:
+            return ""
+        self.users.pop(device, None)
+        return self._delete(system, device)
+
+    def adopt(self, device: str, user: str, created: bool) -> None:
+        """A sub-interface a previous run left, with one of its users."""
+        self.users.setdefault(device, set()).add(user)
+        if created:
+            self.created.add(device)
+
+    def created_here(self, device: str) -> bool:
+        return device in self.created
+
+    def _delete(self, system: System, device: str) -> str:
+        if device not in self.created:
+            return ""
+        self.created.discard(device)
+        problem = system.run(["ip", "link", "del", device], None)
+        return f"{device}: {problem}" if problem else ""
+
+
+@dataclass
 class _Held:
     plan: Plan
-    created_link: bool = False
 
 
 @dataclass
@@ -377,6 +433,8 @@ class BalanceHost:
     served: list[Served] = field(default_factory=list)
     #: Called with :meth:`held` when it changed, to find them again after a crash.
     on_change: Callable[[list[dict]], None] | None = None
+    #: VLAN sub-interfaces, shared with the management addresses of the node.
+    links: VlanLinks = field(default_factory=VlanLinks)
 
     def __post_init__(self) -> None:
         if self.system is None:
@@ -440,7 +498,7 @@ class BalanceHost:
     def held(self) -> list[dict]:
         """The VIPs on the interfaces now, as saved in the state directory."""
         return [{"vip": h.plan.vip, "interface": h.plan.interface, "vlan": h.plan.vlan,
-                 "created_link": h.created_link}
+                 "created_link": bool(h.plan.vlan) and self.links.created_here(h.plan.device)}
                 for _, h in sorted(self._held.items())]
 
     def adopt(self, saved: list[dict]) -> None:
@@ -452,23 +510,19 @@ class BalanceHost:
                             int(item.get("vlan", 0)), 0, "tcp")
             except (KeyError, TypeError, ValueError):
                 continue
-            self._held.setdefault(plan.address, _Held(plan, bool(item.get("created_link"))))
+            if plan.address in self._held:
+                continue
+            self._held[plan.address] = _Held(plan)
+            if plan.vlan:
+                self.links.adopt(plan.device, _user(plan), bool(item.get("created_link")))
 
     def _take(self, plan: Plan) -> tuple[_Held | None, list[str]]:
         system = self.system
         held = _Held(plan)
         if plan.vlan:
-            if len(plan.device) > IFNAMSIZ:
-                return None, [f"{plan.device}: an interface name has at most {IFNAMSIZ} "
-                              "characters"]
-            problem = system.run(["ip", "link", "add", "link", plan.interface, "name",
-                                  plan.device, "type", "vlan", "id", str(plan.vlan)], None)
-            if problem and "exists" not in problem:
-                return None, [f"VLAN {plan.vlan} on {plan.interface}: {problem}"]
-            held.created_link = not problem
-            problem = system.run(["ip", "link", "set", plan.device, "up"], None)
+            problem = self.links.acquire(system, plan.interface, plan.vlan, _user(plan))
             if problem:
-                return None, self._release(held) + [f"{plan.device} up: {problem}"]
+                return None, [problem]
         problem = system.run(["ip", "addr", "add", plan.vip, "dev", plan.device], None)
         if problem and "exists" not in problem:
             return None, self._release(held) + [f"VIP {plan.vip} on {plan.device}: {problem}"]
@@ -485,10 +539,10 @@ class BalanceHost:
         else:
             log.warning("[BALANCE] %s: VIP %s released from %s", plan.service, plan.vip,
                         plan.device)
-        if held.created_link:
-            problem = system.run(["ip", "link", "del", plan.device], None)
+        if plan.vlan:
+            problem = self.links.release(system, plan.device, _user(plan))
             if problem:
-                errors.append(f"{plan.device}: {problem}")
+                errors.append(problem)
         return errors
 
     def _forward(self, devices: set[str]) -> list[str]:
@@ -518,3 +572,8 @@ class BalanceHost:
 
 def _knob(device: str) -> str:
     return f"/proc/sys/net/ipv4/conf/{device}/forwarding"
+
+
+def _user(plan: Plan) -> str:
+    """A balance VIP among the users of a VLAN sub-interface."""
+    return f"balance {plan.address}"

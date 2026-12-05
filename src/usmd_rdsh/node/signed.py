@@ -37,7 +37,19 @@ USD_PARAMETERS: dict[int, tuple[str, int | None, int, int]] = {
     0x0013: ("sp_mtu", 1412, 576, 9000),
     0x0014: ("voters", 5, 1, 15),
     0x0015: ("voter_removal_delay", 600, 1, 86_400),
+    # Management addresses (extension, usmd_rdsh.node.management): IPv4 as an
+    # integer, its prefix length and its VLAN; absent: no management address.
+    0x0016: ("usd_mgmt_address", None, 1, 2**32 - 1),
+    0x0017: ("usd_mgmt_prefix", None, 8, 32),
+    0x0018: ("usd_mgmt_vlan", None, 1, 4094),
+    0x0019: ("usc_mgmt_address", None, 1, 2**32 - 1),
+    0x001A: ("usc_mgmt_prefix", None, 8, 32),
+    0x001B: ("usc_mgmt_vlan", None, 1, 4094),
 }
+
+#: Codes the configuration tree shows as ``management-address`` / ``management-vlan``
+#: of ``config usd`` and ``config usc`` rather than as plain parameters.
+MANAGEMENT_CODES = frozenset(range(0x0016, 0x001C))
 
 
 def parameter(usd: UsdProperties | None, code: int) -> int | None:
