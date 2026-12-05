@@ -2565,8 +2565,15 @@ class Node(NcpHandlers):  # pylint: disable=too-many-instance-attributes,too-man
             self.save_signed()
             return False
         updated = []
+        try:
+            before = {s.name: s.packages for s in parse_service_file(previous.service_file)}
+        except ValueError:
+            before = {}
         for spec in self.mutation_specs(mutation):
-            if not spec.sequences.get("update"):
+            # A service without 'update' still installs packages it did not
+            # declare before: the runner installs them before the (empty) update.
+            new_packages = bool(spec.packages) and spec.packages != before.get(spec.name)
+            if not spec.sequences.get("update") and not new_packages:
                 continue
             updated.append(spec.name)
             ok = (await self.runner.run(spec, "update")).ok and \

@@ -199,7 +199,7 @@ def _authority(tmp_path):
     RUNTIME.node = None
 
 
-def _commit(tmp_path, prepare, preparations, build_mark):
+def _commit(tmp_path, prepare, preparations, build_mark, packages=()):
     from usmd_rdsh.cli import bridge
     from usmd_rdsh.cli.views.domain import ServiceAreaConfig, UscConfig, UsdConfig
     from usmd_rdsh.cli.views.services import MutationConfig, PreparationConfig, ServiceConfig
@@ -214,7 +214,8 @@ def _commit(tmp_path, prepare, preparations, build_mark):
         name="front", id=1, prefix="10.80.0.0", prefix_length=16)})
     auth.record("service", {"web": ServiceConfig(name="web", id="0a1", area="front",
                                                  vip="10.80.0.10",
-                                                 service_file=str(service_file))})
+                                                 service_file=str(service_file),
+                                                 packages=list(packages))})
     auth.record("preparation", {name: PreparationConfig(name=name, **cfg)
                                 for name, cfg in preparations.items()})
     auth.record("mutation", {"frontal": MutationConfig(name="frontal", services=["web"],
@@ -276,3 +277,25 @@ def test_a_preparation_needs_a_valid_job_on_the_authority(authority, tmp_path):
     bad.write_text("run: [{action: build}]\n", encoding="utf-8")
     with pytest.raises(ValueError, match="preparation 'bad'"):
         _commit(tmp_path, ["bad"], {"bad": {"job_file": str(bad)}}, marks)
+
+
+def test_new_packages_install_on_update_without_an_update_sequence(authority, tmp_path):
+    from usmd_rdsh.node.states import State
+
+    marks = tmp_path / "marks"
+    _commit(tmp_path, [], {}, marks)
+    node = authority
+    node.settings.address = "192.168.1.11"
+    node.management[0x0A1] = 0x0001
+    node.mutation = "frontal"
+    node.set_state(State.ACTIVE, reason="test", force=True)
+    node.runner.install_command = _py(f"import sys; open(r'{marks}','a').write('I'+sys.argv[1])")
+    previous = node.signed.mutations["frontal"]
+
+    _commit(tmp_path, [], {}, marks, packages=["jq"])
+    assert asyncio.run(node.apply_mutation_update("frontal", previous))
+    assert marks.read_text() == "Ijq"
+    # The same packages in the next version: nothing installed again.
+    again = node.signed.mutations["frontal"]
+    assert asyncio.run(node.apply_mutation_update("frontal", again))
+    assert marks.read_text() == "Ijq"

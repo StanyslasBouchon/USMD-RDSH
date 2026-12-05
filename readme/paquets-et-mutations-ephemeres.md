@@ -48,7 +48,7 @@ Avant **`build`** (transmutation, redémarrage, reprise) et avant **`update`** (
 2. si l'installation échoue, rafraîchit l'index (`sudo usmd-root apt-get update`) et réessaie une fois ;
 3. si elle échoue encore, la séquence échoue avant sa première étape (le build échoue, ou l'update revient en arrière comme d'habitude).
 
-L'installation est idempotente : un paquet déjà là ne coûte presque rien. Délai : 30 minutes pour chaque commande d'installation. `unbuild`, `emergency`, `check_health` n'installent rien, et rien n'est désinstallé à l'`unbuild` (un autre service peut s'en servir) : ajouter un `apt-get remove` dans `unbuild` si besoin.
+Un service sans séquence `update` n'est pas sauté pour autant : si la nouvelle version de la mutation lui ajoute des paquets (ou change sa liste), le nœud les installe, puis lance son `check_health` comme après un `update`. Si la liste n'a pas changé, rien n'est relancé. L'installation est idempotente : un paquet déjà là ne coûte presque rien. Délai : 30 minutes pour chaque commande d'installation. `unbuild`, `emergency`, `check_health` n'installent rien, et rien n'est désinstallé à l'`unbuild` (un autre service peut s'en servir) : ajouter un `apt-get remove` dans `unbuild` si besoin.
 
 Le résultat apparaît dans `show mutation status` (dernières exécutions) et dans les journaux, comme les autres étapes.
 
