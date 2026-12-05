@@ -679,6 +679,8 @@ Un usd-operator élu gère tous les nœuds de son USD, un usc-operator élu tous
 
 #### 12.6 Adresses de management de l'USC et de l'USD (demande de l'auteur, 2026-12-05 — à reporter dans ARCH-04)
 
+Mode d'emploi et recette sur VM : `readme/adresses-de-management.md`.
+
 | ID | Niveau | Exigence | État | Remarque |
 |---|---|---|---|---|
 | ARCH-12.6-1 | Demande | L'USC et l'USD reçoivent chacun une adresse de management (adresse/préfixe, VLAN facultatif) | done | `config usc` / `config usd` → `set management-address 192.168.10.5/24`, `set management-vlan 30` ; `management.check_cidr` (adresse d'hôte utilisable, préfixe 8..32) ; `test_management.py::test_a_management_address_is_a_usable_host_address` |
