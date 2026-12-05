@@ -21,7 +21,7 @@ from usmd_rdsh.node.ncp.codec import (
 from usmd_rdsh.node.node import Node
 from usmd_rdsh.node.raft import Raft, StateMachine, balance_record, standby_record
 from usmd_rdsh.node.crypto import SigningKey
-from usmd_rdsh.node.services import Balance, ServiceFileError, parse_service_file
+from usmd_rdsh.node.services import Balance, Management, ServiceFileError, parse_service_file
 from usmd_rdsh.node.states import State
 from usmd_rdsh.node.wire import Reader
 
@@ -600,4 +600,110 @@ def test_a_direct_return_owner_and_its_hosts(tmp_path):
         assert "ip addr add 192.168.1.50/24 dev eth0" in fake.calls
         node.balancer.stop()
         assert fake.calls[-1].endswith("delete table netdev usmd_balance_dr\n>")
+    asyncio.run(scenario())
+
+
+# -- the management VIP: the same holder, its VLAN, its sources only --------------------
+
+
+PG_MANAGED = PG_FILE + (b"management: {vip: 10.99.0.40/24, port: 5433, vlan: 99, "
+                        b"allow: [10.99.0.0/24, 10.98.1.7]}\n")
+
+
+def test_management_is_read_from_the_service_file():
+    (spec,) = parse_service_file(PG_MANAGED)
+    assert spec.management == Management("10.99.0.40/24", 5433, 99,
+                                         ("10.99.0.0/24", "10.98.1.7/32"))
+    assert spec.elected and spec.management.address == "10.99.0.40"
+    (alone,) = parse_service_file("name: pg\nexpose: {port: 5432}\n"
+                                  "management: {vip: 10.99.0.40, port: 5432}\n")
+    assert alone.balance is None and alone.elected and alone.management.allow == ()
+    assert not parse_service_file("name: pg\nexpose: {port: 5432}\n")[0].elected
+    for wrong, reason in (("{vip: 10.99.0.40, port: 0}", "'management: port'"),
+                          ("{vip: 10.99.0.255/24, port: 80}", "cannot be held"),
+                          ("{vip: 10.99.0.40, port: 80, vlan: 5000}", "'management: vlan'"),
+                          ("{vip: 10.99.0.40, port: 80, allow: [nowhere]}", "allow"),
+                          ("{vip: 10.99.0.40, port: 80, allow: 10.0.0.0/8}", "list of IPv4"),
+                          ("{vip: 10.99.0.40, port: 80, mode: dr}", "vip, port, vlan and allow")):
+        with pytest.raises(ServiceFileError, match=reason):
+            parse_service_file(f"name: x\nexpose: {{port: 80}}\nmanagement: {wrong}\n")
+    with pytest.raises(ServiceFileError, match="needs 'expose'"):
+        parse_service_file("name: x\nmanagement: {vip: 10.99.0.40, port: 80}\n")
+    with pytest.raises(ServiceFileError, match="needs its own"):
+        parse_service_file("name: x\nexpose: {port: 80}\nbalance: {vip: 10.1.1.1, port: 80}\n"
+                           "management: {vip: 10.1.1.1, port: 81}\n")
+    with pytest.raises(ServiceFileError, match="needs its own"):
+        parse_service_file("name: a\nexpose: {port: 80}\nbalance: {vip: 10.1.1.1, port: 80}\n"
+                           "---\nname: b\nexpose: {port: 81}\nmanagement: {vip: 10.1.1.1, "
+                           "port: 81}\n")
+
+
+def test_only_the_allowed_sources_reach_the_management_vip():
+    plan = Plan("pg", "10.99.0.40/24", "eth0", 99, 5433, "tcp", PLAN.backends,
+                role="management", allow=("10.99.0.0/24",))
+    text = ruleset([plan])
+    assert "ip saddr { 10.99.0.0/24 } ip daddr 10.99.0.40 tcp dport 5433 dnat ip to jhash" in text
+    guard = text[text.index("chain guard"):]
+    guard = guard[:guard.index("\n\t}")]
+    assert "type filter hook prerouting priority -150" in guard
+    assert "ct direction reply accept" in guard  # the instances' answers come back
+    assert guard.index("ip saddr { 10.99.0.0/24 } ip daddr 10.99.0.40 tcp dport 5433 accept") \
+        < guard.index("ip daddr 10.99.0.40 drop")  # nothing else: no SSH, no other port
+    assert "ct original ip daddr 10.99.0.40 masquerade" in text  # in its VLAN
+    # No instance takes clients: still guarded, the VIP refuses everything.
+    idle = Plan("pg", "10.99.0.40/24", "eth0", 99, 5433, "tcp", role="management")
+    assert "ip daddr 10.99.0.40 drop" in ruleset([idle]) and "dnat" not in ruleset([idle])
+    assert "chain guard" not in ruleset([PLAN])  # a balance VIP is not filtered
+
+
+def test_the_owner_holds_the_management_vip_in_its_vlan(tmp_path):
+    from usmd_rdsh.cli.actions.catalog import balance_rows  # pylint: disable=import-outside-toplevel
+    from usmd_rdsh.cli.runtime import RUNTIME  # pylint: disable=import-outside-toplevel
+
+    async def scenario():
+        node, fake = _master(tmp_path)
+        node.signed.mutations["db"] = MutationProperties("db", 2, 1000, 1, 3, PG_MANAGED).sign(
+            node.authority.usc)
+        assert await node.elect_balance()
+        node._sync_balance()
+        node.refresh_balance()
+        plans = {p.role: p for p in node.balancer.plans}
+        assert set(plans) == {"balance", "management"}
+        managed = plans["management"]
+        assert (managed.device, managed.port, managed.mode, managed.allow) == \
+            ("eth0.99", 5433, "snat", ("10.99.0.0/24", "10.98.1.7/32"))
+        assert managed.backends == (("10.80.0.20", 5432),)  # the same instance, directly
+        assert "ip addr add 10.99.0.40/24 dev eth0.99" in fake.calls
+        assert "ip addr add 192.168.1.50/24 dev eth0.30" in fake.calls
+        RUNTIME.node = node
+        try:
+            rows = {r["vip"]: r for r in balance_rows()}
+            row = rows["10.99.0.40/24 vlan 99"]
+            assert row["port"] == "5433/tcp management, from 10.99.0.0/24, 10.98.1.7/32"
+            assert row["interface"] == "eth0.99" and row["instances"] == "10.80.0.20:5432"
+            assert rows["192.168.1.50/24 vlan 30"]["port"] == "5432/tcp snat"
+        finally:
+            RUNTIME.node = None
+        node.state = State.INACTIVE_EMERGENCY_HEALTH_CHECK  # no longer serves: both go
+        assert await node.elect_balance()
+        node._sync_balance()
+        assert "ip addr del 10.99.0.40/24 dev eth0.99" in fake.calls
+        assert "ip addr del 192.168.1.50/24 dev eth0.30" in fake.calls
+    asyncio.run(scenario())
+
+
+def test_a_management_vip_alone_is_elected_and_held(tmp_path):
+    async def scenario():
+        node, fake = _master(tmp_path)
+        alone = (b"name: pg\nexpose: {port: 5432}\nmanagement: {vip: 10.99.0.40/24, "
+                 b"port: 5432, vlan: 99, allow: [10.99.0.0/24]}\n")
+        node.signed.mutations["db"] = MutationProperties("db", 2, 1000, 1, 3, alone).sign(
+            node.authority.usc)
+        assert await node.elect_balance()
+        node._sync_balance()
+        node.refresh_balance()
+        (plan,) = node.balancer.plans
+        assert (plan.role, plan.device) == ("management", "eth0.99")
+        assert any("10.99.0.40/24" in e for e in node.events)
+        assert not any("192.168.1.50" in c for c in fake.calls)
     asyncio.run(scenario())

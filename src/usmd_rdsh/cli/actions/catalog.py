@@ -222,30 +222,37 @@ def balance_rows() -> list[dict]:
     node = RUNTIME.node
     if node is None:
         return []
-    held = {p.service: p for p in node.balancer.plans}
+    held = {(p.service, p.role): p for p in node.balancer.plans}
     rows = []
     for service_id, spec in node.balanced_services().items():
         owner = node.balance_owners.get(service_id, "")
-        plan = held.get(spec.name)
-        if plan is not None:
-            instances = ", ".join(f"{a}:{p}" for a, p in plan.backends) or "none takes clients"
-        elif owner:
-            instances = "(known by the owner)"
-        else:
-            instances = "-"
         hosts = node.service_hosts(spec.name)
         standby = node.balance_standby.get(service_id, "")
-        rows.append({
-            "service": spec.name,
-            "vip": spec.balance.vip + (f" vlan {spec.balance.vlan}" if spec.balance.vlan else ""),
-            "port": f"{spec.balance.port}/{spec.expose.protocol} {spec.balance.mode}",
-            "interface": plan.device if plan is not None else "",
-            "owner": (owner + " (self)" if owner == node.node_id else owner) if owner
-            else "none" + ("" if hosts else " (no Active node runs it)"),
-            "standby": (standby + " (self)" if standby == node.node_id else standby) or "none",
-            "here": _balance_here(node, service_id, plan is not None),
-            "instances": instances,
-        })
+        vips = [("balance", spec.balance, f"{spec.balance.mode}")] if spec.balance else []
+        if spec.management is not None:
+            vips.append(("management", spec.management,
+                         "management, from " + (", ".join(spec.management.allow) or "any")))
+        for role, vip, how in vips:
+            plan = held.get((spec.name, role))
+            if plan is not None:
+                instances = ", ".join(f"{a}:{p}" for a, p in plan.backends) or \
+                    "none takes clients"
+            elif owner:
+                instances = "(known by the owner)"
+            else:
+                instances = "-"
+            rows.append({
+                "service": spec.name,
+                "vip": vip.vip + (f" vlan {vip.vlan}" if vip.vlan else ""),
+                "port": f"{vip.port}/{spec.expose.protocol} {how}",
+                "interface": plan.device if plan is not None else "",
+                "owner": (owner + " (self)" if owner == node.node_id else owner) if owner
+                else "none" + ("" if hosts else " (no Active node runs it)"),
+                "standby": (standby + " (self)" if standby == node.node_id else standby)
+                or "none",
+                "here": _balance_here(node, service_id, plan is not None),
+                "instances": instances,
+            })
     return rows
 
 
@@ -277,7 +284,8 @@ def _balance_text(rows: list[dict]) -> str:
     return text + (f"\n\nBalance: {error}" if error else
                    "\n\nOwner and standby elected by the USD master; the standby takes the "
                    "VIP over after 3 missed advertisements; snat: address substitution, "
-                   "dr: direct return (the instance sees the client).")
+                   "dr: direct return (the instance sees the client); management: held "
+                   "with the balance VIP, its allowed sources only, address substituted.")
 
 
 @action(cli="show service balance",

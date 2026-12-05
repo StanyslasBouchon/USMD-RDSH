@@ -16,6 +16,11 @@ A service file is a UTF-8 YAML stream, one document per service [8.3]::
                          mode: snat} - with expose: one node elected by the
                          master holds the VIP on its physical interface and
                          spreads the clients over the instances (node/balance.py)
+    management:          (extension) {vip: 10.99.0.40/24, port: 5432, vlan: 99,
+                         allow: [10.99.0.0/24]} - with expose: a second VIP to
+                         administer the service, held by the node elected for
+                         the balance VIP (or alone), in its own VLAN; only the
+                         sources of allow reach it, and on that port only
     probe / peers_changed: (extension) sequences: whether the instance takes
                          clients now (exit 0), and what to do when the other
                          instances of the service changed ($USMD_PEERS)
@@ -67,7 +72,8 @@ log = logging.getLogger("usmd_rdsh.services")
 SEQUENCES = ("build", "unbuild", "emergency", "check_health", "update",
              "probe", "peers_changed")
 DEFAULT_TIMEOUT = 300
-KNOWN_KEYS = {"name", "type", "dependencies", "sp", "files", "expose", "balance", *SEQUENCES}
+KNOWN_KEYS = {"name", "type", "dependencies", "sp", "files", "expose", "balance", "management",
+              *SEQUENCES}
 PROTOCOLS = ("tcp", "udp")
 BALANCE_MODES = ("snat", "dr")  # address substitution, direct return
 #: A file delivered with a service: a plain name, no directory, not hidden.
@@ -168,6 +174,24 @@ class Balance:
         return self.vip.partition("/")[0]
 
 
+@dataclass(frozen=True, slots=True)
+class Management:
+    """The address administrators use for the whole service: *vip*
+    (address/prefix) in VLAN *vlan* (0: none), port *port*, held by the node
+    elected for the service's VIPs. Only the sources of *allow* (empty: any)
+    reach it, and on that port only; their connections go to the instances
+    taking clients, with address substitution."""
+
+    vip: str
+    port: int
+    vlan: int = 0
+    allow: tuple[str, ...] = ()
+
+    @property
+    def address(self) -> str:
+        return self.vip.partition("/")[0]
+
+
 @dataclass(slots=True)
 class ServiceSpec:  # pylint: disable=too-many-instance-attributes
     name: str
@@ -177,6 +201,12 @@ class ServiceSpec:  # pylint: disable=too-many-instance-attributes
     files: dict[str, bytes] = field(default_factory=dict)
     expose: Exposure | None = None
     balance: Balance | None = None
+    management: Management | None = None
+
+    @property
+    def elected(self) -> bool:
+        """The master elects a node to hold its VIPs: balance, management or both."""
+        return self.balance is not None or self.management is not None
 
 
 def _parse_expose(value: object) -> Exposure | None:
@@ -203,10 +233,30 @@ def _parse_expose(value: object) -> Exposure | None:
     return Exposure(port, protocol, prefixes)
 
 
-def _parse_balance(value: object, expose: Exposure | None) -> Balance | None:
-    """``balance: {vip: 192.168.1.50/24, port: 5432, vlan: 0, mode: snat}``."""
+def _parse_vip(key: str, value: dict) -> tuple[str, int, int]:
+    """(address/prefix, port, vlan) of a VIP an interface can hold."""
     import ipaddress  # pylint: disable=import-outside-toplevel
 
+    try:
+        interface = ipaddress.IPv4Interface(str(value.get("vip", "")))
+    except ValueError as exc:
+        raise ServiceFileError(f"'{key}: vip' is an IPv4 address/prefix: {exc}") from exc
+    broadcast = interface.network.prefixlen < 31 and \
+        interface.ip == interface.network.broadcast_address
+    if interface.ip.is_unspecified or interface.ip.is_multicast or interface.ip.is_loopback \
+            or broadcast:
+        raise ServiceFileError(f"'{key}: vip' {interface.ip} cannot be held by an interface")
+    port = value.get("port")
+    if not isinstance(port, int) or isinstance(port, bool) or not 1 <= port <= 65535:
+        raise ServiceFileError(f"'{key}: port' is the public port on the VIP, 1 to 65535")
+    vlan = value.get("vlan", 0)
+    if not isinstance(vlan, int) or isinstance(vlan, bool) or not 0 <= vlan <= 4094:
+        raise ServiceFileError(f"'{key}: vlan' is 0 (none) or a VLAN id, 1 to 4094")
+    return str(interface), port, vlan
+
+
+def _parse_balance(value: object, expose: Exposure | None) -> Balance | None:
+    """``balance: {vip: 192.168.1.50/24, port: 5432, vlan: 0, mode: snat}``."""
     if value is None:
         return None
     if not isinstance(value, dict) or set(value) - {"vip", "port", "vlan", "mode"}:
@@ -214,25 +264,33 @@ def _parse_balance(value: object, expose: Exposure | None) -> Balance | None:
     if expose is None:
         raise ServiceFileError("'balance' needs 'expose': the VIP spreads clients over "
                                "the exposed ports of the instances")
-    try:
-        interface = ipaddress.IPv4Interface(str(value.get("vip", "")))
-    except ValueError as exc:
-        raise ServiceFileError(f"'balance: vip' is an IPv4 address/prefix: {exc}") from exc
-    broadcast = interface.network.prefixlen < 31 and \
-        interface.ip == interface.network.broadcast_address
-    if interface.ip.is_unspecified or interface.ip.is_multicast or interface.ip.is_loopback \
-            or broadcast:
-        raise ServiceFileError(f"'balance: vip' {interface.ip} cannot be held by an interface")
-    port = value.get("port")
-    if not isinstance(port, int) or isinstance(port, bool) or not 1 <= port <= 65535:
-        raise ServiceFileError("'balance: port' is the public port on the VIP, 1 to 65535")
-    vlan = value.get("vlan", 0)
-    if not isinstance(vlan, int) or isinstance(vlan, bool) or not 0 <= vlan <= 4094:
-        raise ServiceFileError("'balance: vlan' is 0 (none) or a VLAN id, 1 to 4094")
+    vip, port, vlan = _parse_vip("balance", value)
     mode = value.get("mode", "snat")
     if mode not in BALANCE_MODES:
         raise ServiceFileError("'balance: mode' is snat or dr")
-    return Balance(str(interface), port, vlan, mode)
+    return Balance(vip, port, vlan, mode)
+
+
+def _parse_management(value: object, expose: Exposure | None) -> Management | None:
+    """``management: {vip: 10.99.0.40/24, port: 5432, vlan: 99, allow: [10.99.0.0/24]}``."""
+    import ipaddress  # pylint: disable=import-outside-toplevel
+
+    if value is None:
+        return None
+    if not isinstance(value, dict) or set(value) - {"vip", "port", "vlan", "allow"}:
+        raise ServiceFileError("'management' has vip, port, vlan and allow")
+    if expose is None:
+        raise ServiceFileError("'management' needs 'expose': the VIP leads to the exposed "
+                               "ports of the instances")
+    vip, port, vlan = _parse_vip("management", value)
+    allow = value.get("allow") or []
+    if not isinstance(allow, list):
+        raise ServiceFileError("'management: allow' is a list of IPv4 prefixes")
+    try:
+        prefixes = tuple(str(ipaddress.IPv4Network(str(p), strict=False)) for p in allow)
+    except ValueError as exc:
+        raise ServiceFileError(f"'management: allow': {exc}") from exc
+    return Management(vip, port, vlan, prefixes)
 
 
 def check_file_name(name: str) -> str:
@@ -304,13 +362,17 @@ def parse_service_file(text: str | bytes) -> list[ServiceSpec]:
         expose = _parse_expose(document.get("expose"))
         services.append(ServiceSpec(name, kind, dependencies, sequences,
                                     _parse_files(document.get("files")), expose,
-                                    _parse_balance(document.get("balance"), expose)))
+                                    _parse_balance(document.get("balance"), expose),
+                                    _parse_management(document.get("management"), expose)))
     names = [s.name for s in services]
     if len(names) != len(set(names)):
         raise ServiceFileError("a service appears twice")
     vips = [s.balance.address for s in services if s.balance]
     if len(vips) != len(set(vips)):
         raise ServiceFileError("two services balance on the same VIP")
+    vips += [s.management.address for s in services if s.management]
+    if len(vips) != len(set(vips)):
+        raise ServiceFileError("a management VIP is taken by another VIP: each needs its own")
     return services
 
 

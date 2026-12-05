@@ -81,6 +81,8 @@ BUCKETS = 256
 #: Before the exposure table (-100): a public port equal to 60000 + id still
 #: reaches the balance, not the owner's own instance.
 PRIORITY = -101
+#: The management VIPs' filter: after connection tracking (-200), before any nat.
+GUARD_PRIORITY = -150
 IFNAMSIZ = 15
 
 #: Balance_status answers (NCP 0x0018).
@@ -111,6 +113,10 @@ class Plan:  # pylint: disable=too-many-instance-attributes
     nodes: tuple[str, ...] = ()  # node of each backend, in the same order (node id order)
     mode: str = "snat"
     me: str = ""  # with dr: this node's own address, whose buckets go up locally
+    #: "management": the service's management VIP (always snat), reached from
+    #: *allow* only (empty: any source), and on *port* only.
+    role: str = "balance"
+    allow: tuple[str, ...] = ()
 
     @property
     def address(self) -> str:
@@ -134,8 +140,8 @@ class Plan:  # pylint: disable=too-many-instance-attributes
         if not self.backends or self.mode == "dr":
             return ""
         targets = ", ".join(f"{i} : {a} . {p}" for i, (a, p) in enumerate(self.backends))
-        return (f"ip daddr {self.address} {self.protocol} dport {self.port} dnat ip to "
-                f"jhash ip saddr . {self.protocol} sport mod {len(self.backends)} "
+        return (f"{self.sources()}ip daddr {self.address} {self.protocol} dport {self.port} "
+                f"dnat ip to jhash ip saddr . {self.protocol} sport mod {len(self.backends)} "
                 f"seed 0x{HASH_SEED:08x} map {{ {targets} }}")
 
     def substitution(self) -> str:
@@ -143,6 +149,20 @@ class Plan:  # pylint: disable=too-many-instance-attributes
         that the instance keeps its peer after a failover; in a VLAN the holder's
         address (the instances may not reach the VLAN directly)."""
         return "masquerade" if self.vlan else f"snat ip to {self.address}"
+
+    def sources(self) -> str:
+        """The match on the allowed sources, "" when any may connect."""
+        return f"ip saddr {{ {', '.join(self.allow)} }} " if self.allow else ""
+
+    def guard(self) -> list[str]:
+        """A management VIP: what reaches the holder for it, except the allowed
+        sources on its port, is dropped before any translation - the holder's
+        other ports (SSH, the instance on 0.0.0.0) are not reached through it."""
+        if self.role != "management":
+            return []
+        return [f"{self.sources()}ip daddr {self.address} {self.protocol} dport {self.port} "
+                f"accept comment \"{self.service}\"",
+                f"ip daddr {self.address} drop comment \"{self.service}\""]
 
 
 @dataclass(frozen=True, slots=True)
@@ -170,6 +190,16 @@ def ruleset(plans: list[Plan], served: list[Served] | None = None) -> str:
     rules = [(p, p.dnat()) for p in sorted(plans, key=lambda p: p.address)]
     rules = [(p, r) for p, r in rules if r]
     local = [f"\t\t{s.rule()}" for s in sorted(served or [], key=lambda s: s.address)]
+    guard = [f"\t\t{line}" for p in sorted(plans, key=lambda p: p.address) for line in p.guard()]
+    if guard:
+        # Before connection tracking translates (nat, -100): answers are let through.
+        lines += [f"table ip {TABLE} {{",
+                  "\tchain guard {",
+                  f"\t\ttype filter hook prerouting priority {GUARD_PRIORITY}; policy accept;",
+                  "\t\tct direction reply accept",
+                  *guard,
+                  "\t}",
+                  "}"]
     if rules or local:
         body = [f"\t\t{rule} comment \"{plan.service}\"" for plan, rule in rules]
         lines += [f"table ip {TABLE} {{",

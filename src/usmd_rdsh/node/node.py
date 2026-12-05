@@ -1517,8 +1517,8 @@ class Node(NcpHandlers):  # pylint: disable=too-many-instance-attributes,too-man
     # ------------------------------------------------------------------
 
     def balance_specs(self) -> dict[str, ServiceSpec]:
-        """Service name -> the definition declaring its balance: from this node's
-        mutation first, else from the first mutation in force (by name)."""
+        """Service name -> the definition declaring its VIPs (balance, management):
+        from this node's mutation first, else from the first mutation in force."""
         order = sorted(self.signed.in_force())
         if self.mutation in order:
             order.remove(self.mutation)
@@ -1526,12 +1526,13 @@ class Node(NcpHandlers):  # pylint: disable=too-many-instance-attributes,too-man
         specs: dict[str, ServiceSpec] = {}
         for mutation in order:
             for spec in self.mutation_specs(mutation):
-                if spec.balance is not None:
+                if spec.elected:
                     specs.setdefault(spec.name, spec)
         return specs
 
     def balanced_services(self) -> dict[int, ServiceSpec]:
-        """Service id -> definition, for the catalogued services with a balance VIP."""
+        """Service id -> definition, for the catalogued services with a balance or a
+        management VIP: the master elects one node to hold both."""
         specs = self.balance_specs()
         return {service_id: specs[entry.name] for service_id, entry in
                 sorted(self.signed.catalog().items()) if entry.name in specs}
@@ -1587,8 +1588,9 @@ class Node(NcpHandlers):  # pylint: disable=too-many-instance-attributes,too-man
                     return True
                 chosen = standby if standby in hosts else hosts[0]
                 if await raft.propose([balance_record(raft.term, service_id, chosen)], 5):
+                    vips = ", ".join(v.vip for v in (spec.balance, spec.management) if v)
                     self.event(f"{chosen} holds the balance VIP of {spec.name} "
-                               f"({spec.balance.vip})" + (f", instead of {owner}" if owner else ""),
+                               f"({vips})" + (f", instead of {owner}" if owner else ""),
                                logging.WARNING)
                 return True
             others = [h for h in hosts if h != owner]
@@ -1722,7 +1724,8 @@ class Node(NcpHandlers):  # pylint: disable=too-many-instance-attributes,too-man
         """The VIPs this node holds, each with the instances taking clients, in
         node id order: every holder lists them alike, so that the hash sends a
         connection to the same instance after a failover. With direct return,
-        each instance is its node's address (the frame goes there as it is)."""
+        each instance is its node's address (the frame goes there as it is).
+        A management VIP goes to the same instances, always with substitution."""
         plans: list[Plan] = []
         mine = self.balance_holding()
         if not mine or self.state != State.ACTIVE:
@@ -1732,29 +1735,46 @@ class Node(NcpHandlers):  # pylint: disable=too-many-instance-attributes,too-man
         for service_id in sorted(mine):
             entry = catalog.get(service_id)
             spec = specs.get(entry.name) if entry is not None else None
-            if spec is None or spec.balance is None or spec.expose is None:
+            if spec is None or not spec.elected or spec.expose is None:
                 continue
-            direct = spec.balance.mode == "dr"
-            backends, nodes = [], []
-            for host in self.service_hosts(entry.name):
-                if host == self.node_id:
-                    if self.balance_answer(service_id) == balance.TAKES_CLIENTS:
-                        backends.append((self.settings.address, spec.balance.port) if direct
-                                        else (entry.vip, spec.expose.port))  # its own
-                        nodes.append(host)
-                    continue
-                if self.balance_status.get((service_id, host)) != balance.TAKES_CLIENTS:
-                    continue
+            takers = self._balance_takers(service_id, entry.name)  # (node, address or "")
+            nodes = tuple(node_id for node_id, _ in takers)
+
+            def backends(direct: bool, port: int, takers=takers, entry=entry, spec=spec,
+                         service_id=service_id) -> tuple[tuple[str, int], ...]:
+                if direct:  # each frame goes to the instance's node as it is
+                    return tuple((address or self.settings.address, port)
+                                 for _, address in takers)
+                return tuple((address, public_port(service_id)) if address
+                             else (entry.vip, spec.expose.port)  # its own, directly
+                             for _, address in takers)
+
+            if spec.balance is not None:
+                plans.append(Plan(spec.name, spec.balance.vip, self.balance_interface(),
+                                  spec.balance.vlan, spec.balance.port, spec.expose.protocol,
+                                  backends(spec.balance.mode == "dr", spec.balance.port),
+                                  entry.vip, nodes, spec.balance.mode, self.settings.address))
+            if spec.management is not None:
+                plans.append(Plan(spec.name, spec.management.vip, self.balance_interface(),
+                                  spec.management.vlan, spec.management.port,
+                                  spec.expose.protocol, backends(False, spec.management.port),
+                                  entry.vip, nodes, "snat", self.settings.address,
+                                  "management", spec.management.allow))
+        return plans
+
+    def _balance_takers(self, service_id: int, name: str) -> list[tuple[str, str]]:
+        """The hosts of *name* whose instance takes clients, in node id order:
+        (node id, its address), the address "" for this node's own instance."""
+        takers = []
+        for host in self.service_hosts(name):
+            if host == self.node_id:
+                if self.balance_answer(service_id) == balance.TAKES_CLIENTS:
+                    takers.append((host, ""))
+            elif self.balance_status.get((service_id, host)) == balance.TAKES_CLIENTS:
                 record = self.tables.nodes.by_id(host)
                 if record is not None:
-                    backends.append((record.record.address, spec.balance.port if direct
-                                     else public_port(service_id)))
-                    nodes.append(host)
-            plans.append(Plan(spec.name, spec.balance.vip, self.balance_interface(),
-                              spec.balance.vlan, spec.balance.port, spec.expose.protocol,
-                              tuple(backends), entry.vip, tuple(nodes), spec.balance.mode,
-                              self.settings.address))
-        return plans
+                    takers.append((host, record.record.address))
+        return takers
 
     def balance_served(self) -> list[Served]:
         """Direct-return VIPs of the services this node runs: VIP:port reaches its
@@ -1827,7 +1847,7 @@ class Node(NcpHandlers):  # pylint: disable=too-many-instance-attributes,too-man
         """The holder advertises each VIP to the other of the pair; a standby that
         heard its owner and then misses MISSED advertisements takes the VIP over."""
         now = time.monotonic() if now is None else now
-        held = {p.service: p for p in self.balancer.plans}
+        held = {p.service: p for p in self.balancer.plans}  # both VIPs list the same nodes
         catalog = self.signed.catalog()
         for service_id in sorted(self.balance_holding()):
             entry = catalog.get(service_id)
