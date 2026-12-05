@@ -37,6 +37,7 @@ from usmd_rdsh.node.ncp.codec import (
 from usmd_rdsh.node.services import (
     check_file_name,
     load_yaml_stream,
+    parse_packages,
     parse_service_file,
 )
 from usmd_rdsh.node.signed import USD_PARAMETERS, is_retired
@@ -446,6 +447,10 @@ def _service_file(names: list[str], services_cfg: dict) -> bytes:
         if svc.files:
             document["files"] = {**(document.get("files") or {}),
                                  **_attached_files(name, svc.files)}
+        packages = getattr(svc, "packages", None)
+        if packages:
+            declared = parse_packages(document.get("packages"))
+            document["packages"] = declared + [p for p in packages if p not in declared]
         documents.append(document)
     text = yaml.safe_dump_all(documents, sort_keys=False, allow_unicode=True)
     parse_service_file(text)  # refuse what a node would refuse

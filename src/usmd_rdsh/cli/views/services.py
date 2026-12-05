@@ -8,6 +8,7 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 
 from usmd_rdsh.cli.bridge import AUTHORITY
 from usmd_rdsh.cli.views.common import NODE_ACCESS, IPv4
+from usmd_rdsh.node.services import ServiceFileError, parse_packages
 
 
 class MutationConfig(BaseModel):
@@ -83,8 +84,19 @@ class ServiceConfig(BaseModel):
     files: list[str] = Field(
         [], description="Files on the authority the sequences use (scripts, SQL...): signed with "
                         "the mutation, written to $USMD_FILES_DIR on every node hosting it")
+    packages: list[str] = Field(
+        [], description="Packages every node hosting it installs before build and update "
+                        "(added to the service file's 'packages'), e.g. nginx,curl")
     step_timeout: int = Field(300, ge=1, description="Unused: set 'timeout:' per step in the "
                                                      "service file (300 s by default)")
+
+    @field_validator("packages", mode="before")
+    @classmethod
+    def _packages(cls, value):
+        try:
+            return parse_packages(value)
+        except ServiceFileError as exc:
+            raise ValueError(str(exc)) from exc
 
     @field_validator("id")
     @classmethod

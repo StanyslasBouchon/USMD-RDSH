@@ -5,6 +5,8 @@ A service file is a UTF-8 YAML stream, one document per service [8.3]::
     name: web            (required, unique in the USD)
     type: static         (static | dynamic, static by default)
     dependencies: [db]
+    packages: [nginx, "curl=7.88*"]   (extension) installed by the node before
+                         build and update, through the root relay [README]
     build / unbuild / emergency / check_health / update:   sequences
 
     files:               (extension) name -> base64 content, written to
@@ -38,6 +40,13 @@ for the commands root listed in ``/etc/usmd-root/commands``::
 Such a command runs outside the sandbox: it sees the system's /tmp, not the
 node's private one, so files are passed from $USMD_FILES_DIR or $USMD_DATA_DIR.
 
+``packages`` saves writing the install step: before build and update (and
+before the ``run`` of an ephemeral mutation, node/ephemeral.py) the runner
+installs them with its ``install_command`` (``config system service-host
+package-install``, apt-get through the root relay by default). A failure
+refreshes the package index (``package-refresh``) and tries once more; a
+second failure fails the sequence before its first step.
+
 Nothing is executed unless the authority's signature on the mutation
 properties carrying the file has been checked [8.3] - the caller's duty,
 enforced by :class:`ServiceRunner` refusing an unverified mutation.
@@ -56,6 +65,7 @@ import binascii
 import logging
 import os
 import re
+import shlex
 import time
 from dataclasses import dataclass, field
 from typing import Callable
@@ -67,7 +77,17 @@ log = logging.getLogger("usmd_rdsh.services")
 SEQUENCES = ("build", "unbuild", "emergency", "check_health", "update",
              "probe", "peers_changed")
 DEFAULT_TIMEOUT = 300
-KNOWN_KEYS = {"name", "type", "dependencies", "sp", "files", "expose", "balance", *SEQUENCES}
+KNOWN_KEYS = {"name", "type", "dependencies", "sp", "files", "expose", "balance", "packages",
+              *SEQUENCES}
+#: Sequences the declared packages are installed before.
+INSTALLED_BEFORE = ("build", "update", "run")
+#: A package as the package manager takes it: name, optionally =version,
+#: /release or :arch; no space, no shell character.
+PACKAGE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.+_:~=*/-]{0,127}$")
+DEFAULT_INSTALL = "sudo usmd-root apt-get install -y --no-install-recommends"
+DEFAULT_REFRESH = "sudo usmd-root apt-get update"
+#: Installing can download a lot: one step of its own, longer than a command's.
+INSTALL_TIMEOUT = 1800
 PROTOCOLS = ("tcp", "udp")
 BALANCE_MODES = ("snat", "dr")  # address substitution, direct return
 #: A file delivered with a service: a plain name, no directory, not hidden.
@@ -177,6 +197,25 @@ class ServiceSpec:  # pylint: disable=too-many-instance-attributes
     files: dict[str, bytes] = field(default_factory=dict)
     expose: Exposure | None = None
     balance: Balance | None = None
+    packages: list[str] = field(default_factory=list)
+
+
+def parse_packages(value: object) -> list[str]:
+    """``packages: [nginx, "openssl=3.0.*"]``: names the package manager takes."""
+    if value is None:
+        return []
+    if isinstance(value, str):
+        value = value.replace(",", " ").split()
+    if not isinstance(value, list):
+        raise ServiceFileError("'packages' is a list of package names")
+    packages = []
+    for item in value:
+        if not isinstance(item, str) or not PACKAGE.match(item):
+            raise ServiceFileError(f"'{item}' is not a package name (letters, digits, "
+                                   ". + _ : ~ = * / -; no space)")
+        if item not in packages:
+            packages.append(item)
+    return packages
 
 
 def _parse_expose(value: object) -> Exposure | None:
@@ -304,7 +343,8 @@ def parse_service_file(text: str | bytes) -> list[ServiceSpec]:
         expose = _parse_expose(document.get("expose"))
         services.append(ServiceSpec(name, kind, dependencies, sequences,
                                     _parse_files(document.get("files")), expose,
-                                    _parse_balance(document.get("balance"), expose)))
+                                    _parse_balance(document.get("balance"), expose),
+                                    parse_packages(document.get("packages"))))
     names = [s.name for s in services]
     if len(names) != len(set(names)):
         raise ServiceFileError("a service appears twice")
@@ -382,6 +422,10 @@ class ServiceRunner:
     def __init__(self, *, shell: bool = True, run_as: str | None = None,
                  environment: Environment | None = None) -> None:
         self.shell = shell
+        #: The command installing packages, the names appended (quoted), and
+        #: the one refreshing the index when it failed.
+        self.install_command = DEFAULT_INSTALL
+        self.refresh_command = DEFAULT_REFRESH
         #: Commands run with the least privileges needed [ARCH 14]: on POSIX,
         #: as this user instead of the node's own account.
         self.run_as = run_as
@@ -405,12 +449,34 @@ class ServiceRunner:
                     return result
                 variables = {}
             env = {**os.environ, **variables} if variables else None
-            ok, lines = await self._sequence(service, sequence, env, depth=0)
+            ok, lines = True, []
+            if service.packages and sequence in INSTALLED_BEFORE:
+                ok, lines = await self.install(service.packages, env)
+            if ok:
+                ok, more = await self._sequence(service, sequence, env, depth=0)
+                lines.extend(more)
             result = RunResult(ok, lines, time.monotonic() - started)
         self.last[(service.name, sequence)] = result
         log.log(logging.INFO if ok else logging.ERROR, "[SERVICE] %s %s %s in %.1fs",
                 service.name, sequence, "succeeded" if ok else "failed", result.duration)
         return result
+
+    async def install(self, packages: list[str], env: dict | None = None) -> tuple[bool, list[str]]:
+        """The packages installed; on failure the index refreshed, then once more."""
+        if not self.install_command.strip():
+            return True, ["packages: no install command configured, none installed"]
+        command = f"{self.install_command} {' '.join(shlex.quote(p) for p in packages)}"
+        ok, output = await self._command(command, INSTALL_TIMEOUT, env)
+        lines = [f"$ {command} -> {'ok' if ok else 'FAILED'}", *output]
+        if ok or not self.refresh_command.strip():
+            return ok, lines
+        refreshed, output = await self._command(self.refresh_command, INSTALL_TIMEOUT, env)
+        lines += [f"$ {self.refresh_command} -> {'ok' if refreshed else 'FAILED'}", *output]
+        if not refreshed:
+            return False, lines
+        ok, output = await self._command(command, INSTALL_TIMEOUT, env)
+        lines += [f"$ {command} -> {'ok' if ok else 'FAILED'}", *output]
+        return ok, lines
 
     async def _sequence(self, service: ServiceSpec, sequence: str, env: dict | None, *,
                         depth: int) -> tuple[bool, list[str]]:

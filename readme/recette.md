@@ -821,6 +821,22 @@ Agent SNMP du nœud, servant USMD-MIB sous l'arc 3 de DEVLING-SMI (PEN 66200). L
 | SNMP-13 | Demande | Tests et interopérabilité | done | `tests/test_snmp.py` (34 tests, dont vecteurs de clés RFC 3414 A.3, v3 à chaque niveau, découverte, refus rapportés, traps v3, console, `usmd.yaml`, MIB de l'hôte, ARP/FDB). Interopérabilité : pysnmp (30 couples auth/priv, noAuthNoPriv, rapports, bulkwalk v3) et net-snmp 5.9 sous Linux (WSL) : 30 couples auth/priv, mauvais mot de passe / utilisateur inconnu / niveau refusés, SET notWritable, walk v3 sha512/aes256 identique au walk v2c, ARP/FDB/DISKIO |
 | SNMP-14 | Limite | Pas d'écriture, pas de VACM | open | Tout utilisateur v3 et la communauté voient toute la MIB en lecture ; pas de contextes. Pas de `hrSWRun`/`hrSWInstalled`, ni `ENTITY-MIB` |
 
+### Annexe E. Paquets des services et mutations éphémères (extension, hors draft, demandée le 2026-12-05)
+
+Mode d'emploi : `readme/paquets-et-mutations-ephemeres.md`.
+
+| ID | Niveau | Exigence | État | Remarque |
+|---|---|---|---|---|
+| EPH-01 | Demande | On dit au nœud quels paquets un service demande | done | Clé `packages: [nom, nom=version…]` du fichier de service (`services.parse_packages` : pas d'espace ni de caractère du shell, doublons retirés) et `config service` → `set packages`, fusionnés dans le fichier signé (`bridge._service_file`) ; tests `test_service_file_declares_packages`, `test_configured_packages_join_the_signed_service_file` |
+| EPH-02 | Demande | Le nœud les installe à la création du service et à sa mutation | done | `ServiceRunner.run` installe avant `build` et `update` (et `run` d'une mutation éphémère), par `sudo usmd-root apt-get install -y --no-install-recommends` ; échec : `apt-get update` puis un nouvel essai ; second échec : la séquence échoue avant sa première étape (l'update revient en arrière comme avant). 30 min par commande. Rien n'est désinstallé à l'unbuild. Tests `test_packages_installed_before_build_not_before_unbuild`, `test_failed_install_refreshes_then_fails_the_build` |
+| EPH-03 | Choix | Gestionnaire de paquets réglable par nœud | done | `config system service-host` : `package-install`, `package-refresh` (vides : rien) |
+| EPH-04 | Demande | Mutations éphémères : un travail ponctuel envoyé aux nœuds, exécuté une fois, sans changer leur mutation | done | `node/ephemeral.py` : document YAML `name`, `packages`, `files`, `run`, `check` ; variables `USMD_EPHEMERAL*`, `USMD_NODE_*`, `USMD_FILES_DIR` (fichiers effacés à la fin) ; historique `show ephemeral`, persistant (`ephemeral.json`), début et fin dans `show node events` |
+| EPH-05 | Choix | Rien ne s'exécute sans l'autorité USC | done | Signature Ed25519 de la clé qui signe les mutations, préfixe de domaine `USMD-EPHEMERAL-1` (aucune confusion avec un autre objet signé), identifiant aléatoire de 16 o, validité 1 min à 7 jours (60 min par défaut) ; un identifiant ne s'exécute qu'une fois, même après redémarrage ; travail expiré ou d'une autre clé refusé. `execute ephemeral sign` (`api:manage`). Tests `test_signature_covers_everything`, `test_node_runs_a_signed_job_once`, `test_node_refuses_unsigned_expired_or_foreign` |
+| EPH-06 | Demande | Déploiement clusterisé et progressif | done | `execute ephemeral deploy file= targets= batch= keep_going= timeout=` sur un operator élu : cibles comme `on` (Fleet, y compris les autres USD pour un usc-operator), lots successifs, arrêt au premier échec. Transport Operate (0x0016) : `{"ephemeral": {"start"}}` puis `{"status"}` toutes les 2 s (une installation dépasse le délai d'une requête NCP). Test `test_operate_start_then_status` |
+| EPH-07 | Demande | Exécution sur un seul nœud | done | `execute ephemeral run file=` |
+| EPH-08 | Limite | Un nœud qui rejoint plus tard ne reçoit pas les mutations éphémères passées | open | Voulu : ce qu'un rôle doit garder va dans son fichier de service (`packages`, `build`) |
+| EPH-09 | Limite | Pas encore essayé sur VM | open | Couvert par les tests unitaires (commandes Python à la place d'apt-get) ; déploiement réel par lots à faire sur le banc |
+
 ---
 
 # Partie 2 — NCP
