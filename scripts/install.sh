@@ -202,13 +202,19 @@ if id "${SERVICE_USER}" &>/dev/null; then
     warn "User '${SERVICE_USER}' already exists — kept."
 else
     info "Creating system user '${SERVICE_USER}'..."
+    # uninstall.sh deletes the user, but userdel keeps its group while an
+    # operator added to it (usermod -aG usmd) is still a member: reuse it.
+    group_option=(--user-group)
+    getent group "${SERVICE_USER}" >/dev/null && group_option=(--gid "${SERVICE_USER}")
     useradd \
+        "${group_option[@]}" \
         --system \
         --no-create-home \
         --home-dir "${DATA_DIR}" \
         --shell /usr/sbin/nologin \
         --comment "USMD-RDSH daemon" \
         "${SERVICE_USER}"
+    USER_CREATED=1
     success "User '${SERVICE_USER}' created."
 fi
 
@@ -220,6 +226,11 @@ info "Creating directories..."
 install -d -m 755 -o root               -g root               "${INSTALL_DIR}"
 install -d -m 750 -o "${SERVICE_USER}"  -g "${SERVICE_USER}"  "${CONFIG_DIR}"
 install -d -m 750 -o "${SERVICE_USER}"  -g "${SERVICE_USER}"  "${DATA_DIR}"
+if [[ "${USER_CREATED:-0}" == 1 ]]; then
+    # An upgrade (uninstall --keep-data, then install): the state kept from the
+    # deleted user is owned by its old uid, which the new user may not get.
+    chown -R "${SERVICE_USER}:${SERVICE_USER}" "${DATA_DIR}"
+fi
 
 success "Directories created."
 
