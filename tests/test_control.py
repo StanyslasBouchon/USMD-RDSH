@@ -76,6 +76,53 @@ def test_a_confirmation_is_shown_once_without_the_refusal(capsys):
                                                     control._NOT_CONFIRMED]  # pylint: disable=protected-access
 
 
+def _script(factory, lines, yes=False):
+    shell = factory.console()
+
+    async def request(message):
+        return await control.run_line(shell, message["line"], message.get("confirm") is True)
+
+    return asyncio.run(control.run_script(request, lines, yes=yes)), shell
+
+
+def test_a_script_runs_every_line_and_exits_0(factory, capsys):
+    status, _ = _script(factory, ["config system global", "set hostname node1", "end",
+                                  "show running-config"])
+    out = capsys.readouterr().out
+    assert status == 0 and "set hostname node1" in out
+    assert "% Error" not in out and "\x1b[" not in out and "node1#" not in out
+
+
+def test_a_failed_commit_stops_the_script_and_aborts_the_block(factory, capsys):
+    status, shell = _script(factory, ["config system global", "set hostname node1", "end",
+                                      "config system snmp", "set contact x", "set port abc",
+                                      "end", "show running-config"])
+    out = capsys.readouterr().out.splitlines()
+    assert status == control.SCRIPT_FAILED
+    assert any(line.startswith("% Error: port: Input should be") for line in out)
+    assert out[-1] == "% Stopped at line 7: end"
+    assert "(config-" not in shell.prompt()  # aborted: nothing half-committed
+    assert RUNTIME.hostname() == "node1" and RUNTIME.config("system snmp").contact == ""
+
+
+def test_an_unknown_line_stops_the_script(factory, capsys):
+    status, _ = _script(factory, ["foo bar", "config system global", "set hostname n2", "end"])
+    out = capsys.readouterr().out.splitlines()
+    assert status == control.SCRIPT_FAILED
+    assert out == ["% Error: Unknown command: foo bar", "% Stopped at line 1: foo bar"]
+    assert RUNTIME.hostname() != "n2"
+
+
+def test_a_confirmation_not_given_stops_the_script(factory, capsys):
+    status, _ = _script(factory, ["write erase", "show version"])
+    out = capsys.readouterr().out.splitlines()
+    assert status == control.SCRIPT_FAILED
+    assert out[-2:] == [f"% Error: {control._NOT_CONFIRMED}",  # pylint: disable=protected-access
+                        "% Stopped at line 1: write erase"]
+    status, _ = _script(factory, ["write erase"], yes=True)
+    assert status == 0
+
+
 def test_a_paste_of_several_lines_is_several_commands():
     lines = control._lines("config usd\r\nset sp-port 9993\nend\n")  # pylint: disable=protected-access
     assert lines == ["config usd", "set sp-port 9993", "end"]
