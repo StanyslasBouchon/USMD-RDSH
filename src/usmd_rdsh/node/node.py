@@ -420,8 +420,8 @@ class Node(NcpHandlers):  # pylint: disable=too-many-instance-attributes,too-man
             await asyncio.sleep(1.0)
             waited += 1.0
         await self.request_management_ids()
-        ok = True
-        for spec in self.mutation_specs(mutation):
+        ok = await self.prepare_mutation(self.signed.mutations[mutation])
+        for spec in self.mutation_specs(mutation) if ok else []:
             if not (await self.runner.run(spec, "build")).ok:
                 ok = False
                 break
@@ -2293,6 +2293,8 @@ class Node(NcpHandlers):  # pylint: disable=too-many-instance-attributes,too-man
         ok = not missing_ids
         if missing_ids:
             self.event(f"No management id for {missing_ids}: build refused", logging.ERROR)
+        if ok and props is not None:
+            ok = await self.prepare_mutation(props)
         for spec in (self.mutation_specs(mutation) if ok else []):
             if not (await self.runner.run(spec, "build")).ok:
                 ok = False
@@ -2548,7 +2550,20 @@ class Node(NcpHandlers):  # pylint: disable=too-many-instance-attributes,too-man
         self.event(f"Mutation {mutation} retired by the authority: its services were unbuilt",
                    logging.WARNING)
 
+    async def prepare_mutation(self, props: MutationProperties) -> bool:
+        """The preparations the mutation carries, those not run here yet
+        (extension, node/ephemeral.py)."""
+        from usmd_rdsh.node.ephemeral import host_of  # pylint: disable=import-outside-toplevel
+
+        return await host_of(self).prepare(props)
+
     async def _run_update(self, mutation: str, previous: MutationProperties) -> bool:
+        if not await self.prepare_mutation(self.signed.mutations[mutation]):
+            self.event(f"A preparation of {mutation} failed: previous version kept, "
+                       "not propagated", logging.ERROR)
+            self.signed.mutations[mutation] = previous
+            self.save_signed()
+            return False
         updated = []
         for spec in self.mutation_specs(mutation):
             if not spec.sequences.get("update"):

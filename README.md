@@ -323,7 +323,7 @@ set management-address 192.168.10.6/24
 end
 ```
 
-Both are signed with the USD properties (parameters 0x0016..0x001B; the USD that carries the USC's address is the one whose usc-operator holds it). Every node computes the holder from the table of operators: among the elected operators of the role that are Active, the smallest identifier. The holder puts the address on the interface of the balance VIPs (`config system service-host` → `balance-interface`, by default the interface holding the node's address), or on `<interface>.<vlan>` (shared with the balance VIPs of the same VLAN: created for the first address, deleted after the last, never when it existed before), and announces it by gratuitous ARP; when the master elects another operator or the holder leaves Active, the address moves. `show usd management` tells who holds each. Reach the operator over SSH, or serve the web interface on it with `config system web-interface` → `set listen-address 0.0.0.0`.
+Both are signed with the USD properties (parameters 0x0016..0x001B; the USD that carries the USC's address is the one whose usc-operator holds it). Every node computes the holder from the table of operators: among the elected operators of the role that are Active, the smallest identifier. The holder puts the address on the interface of the balance VIPs (`config system service-host` → `balance-interface`, by default the interface holding the node's address), or on `<interface>.<vlan>` (shared with the balance VIPs of the same VLAN: created for the first address, deleted after the last, never when it existed before), and announces it by gratuitous ARP; when the master elects another operator or the holder leaves Active, the address moves. `show usd management` tells who holds each. Reach the operator over SSH, or serve the web interface on it with `config system web-interface` → `set listen-address 0.0.0.0`. Setup and test on VMs, step by step: [readme/adresses-de-management.md](readme/adresses-de-management.md).
 
 ---
 
@@ -479,6 +479,10 @@ update: []                # optional — in-place update when a newer definition
 | Update       | `update`        | In-place upgrade when the definition changes while the service is active. |
 
 If **Apply locally** is enabled, the daemon runs the relevant phases on **this node** according to the update flow (including rollback when possible). Catalogue size may be constrained by **`usd.min_services`** and **`usd.max_services`** in configuration (see [Configuration](#configuration)).
+
+### Packages and ephemeral mutations
+
+A service file may list `packages: [nginx, curl]` (or `config service` → `set packages`): the node installs them before `build` and `update`, through the root relay. One-off jobs signed by the USC authority (a rolling package upgrade, SNMP installed everywhere…) are deployed batch by batch with `execute ephemeral sign` / `execute ephemeral deploy`. See [readme/paquets-et-mutations-ephemeres.md](readme/paquets-et-mutations-ephemeres.md) (French).
 
 ### Files on disk (optional)
 

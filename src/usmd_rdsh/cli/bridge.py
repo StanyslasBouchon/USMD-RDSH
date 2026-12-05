@@ -37,15 +37,17 @@ from usmd_rdsh.node.ncp.codec import (
 from usmd_rdsh.node.services import (
     check_file_name,
     load_yaml_stream,
+    parse_packages,
     parse_service_file,
 )
 from usmd_rdsh.node import management
+from usmd_rdsh.node.ephemeral import EphemeralError, preparation_document, preparations
 from usmd_rdsh.node.signed import MANAGEMENT_CODES, USD_PARAMETERS, is_retired
 from usmd_rdsh.node.wire import WireError, is_ulid, now_ms
 
 log = logging.getLogger("usmd_rdsh.cli")
 
-AUTHORITY_PATHS = ("usc", "usd", "service-area", "service", "mutation")
+AUTHORITY_PATHS = ("usc", "usd", "service-area", "service", "mutation", "preparation")
 _CODES = {name: code for code, (name, *_rest) in USD_PARAMETERS.items()}
 _ROLE = {"usc-operator": Role.USC_OPERATOR, "usd-operator": Role.USD_OPERATOR,
          "node-operator": Role.NODE_OPERATOR, "node-executor": Role.NODE_EXECUTOR}
@@ -347,9 +349,13 @@ class AuthorityBridge:
             if not m.services:
                 raise ValueError(f"mutation '{name}' runs no service: give it one, or delete it "
                                  "to retire it [ARCH 8]")
+        preparations_cfg = self._current("preparation") or {}
         mutations = [
             MutationProperties(name, 0, m.average_transmutation * 1000, m.min_instances,
-                               m.max_instances, _service_file(m.services, services_cfg))
+                               m.max_instances,
+                               _service_file(m.services, services_cfg,
+                                             list(getattr(m, "prepare", None) or []),
+                                             preparations_cfg))
             for name, m in sorted(mutations_cfg.items())
         ]
         # A mutation in force that the tree no longer holds is retired: a newer
@@ -365,7 +371,7 @@ def _mutation_differs(held: MutationProperties, built: MutationProperties) -> bo
     (sequences, attached files) exists only on the authority; every other node
     rebuilds an empty one, which says nothing about what is in force."""
     def names(props: MutationProperties) -> list[str]:
-        return [spec.name for spec in parse_service_file(props.service_file)]
+        return [spec.name for spec in parse_service_file(props.service_file)] +             [f"prepare {name}" for name in prepare_names(props.service_file)]
 
     return (held.min_instances, held.max_instances, held.average_transmutation_ms,
             names(held)) != (built.min_instances, built.max_instances,
@@ -437,7 +443,13 @@ def _check_service_ids(node, usd: UsdProperties) -> set[int]:
 
 
 def _check_mutation(mutation: MutationProperties, catalogue: dict[str, int | str]) -> None:
-    """Only catalogue services, with dependencies in their own area [ARCH 8.3, 8.4, 11.1]."""
+    """Only catalogue services, with dependencies in their own area [ARCH 8.3, 8.4, 11.1];
+    preparations a node can run (extension)."""
+    try:
+        preparations(mutation.name, mutation.service_file)
+    except EphemeralError as exc:
+        raise ValueError(f"mutation '{mutation.name}': a preparation is not valid: {exc} "
+                         "(give it a job file: 'config preparation')") from exc
     for spec in parse_service_file(mutation.service_file):
         if spec.name not in catalogue:
             raise ValueError(f"mutation '{mutation.name}': service '{spec.name}' is not in the "
@@ -451,9 +463,40 @@ def _check_mutation(mutation: MutationProperties, catalogue: dict[str, int | str
                                  "area; a service and its dependencies share one area [ARCH 8.4]")
 
 
-def _service_file(names: list[str], services_cfg: dict) -> bytes:
-    """One YAML stream for a mutation, from each service's file [ARCH 8.3]."""
-    documents = []
+def prepare_names(service_file: bytes) -> list[str]:
+    """The preparations a service file carries, by name, in order."""
+    text = service_file.decode("utf-8") if isinstance(service_file, bytes) else service_file
+    return [str(d["prepare"]) for d in load_yaml_stream(text)
+            if isinstance(d, dict) and "prepare" in d]
+
+
+def _preparation(name: str, preparations_cfg: dict) -> dict:
+    """The ``prepare:`` document of a preparation. A node without the job file
+    (every node but the authority) gets its name only: enough to compare."""
+    cfg = preparations_cfg.get(name)
+    if cfg is None:
+        raise ValueError(f"mutation names unknown preparation '{name}' ('config preparation')")
+    if not cfg.job_file:
+        return {"prepare": name}
+    try:
+        text = Path(cfg.job_file).expanduser().read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ValueError(f"preparation '{name}': cannot read {cfg.job_file}: {exc}") from exc
+    try:
+        document = preparation_document(name, text)
+    except EphemeralError as exc:
+        raise ValueError(f"preparation '{name}': {exc}") from exc
+    if cfg.files:
+        document["files"] = {**(document.get("files") or {}),
+                             **_attached_files(name, cfg.files)}
+    return document
+
+
+def _service_file(names: list[str], services_cfg: dict, prepare: list[str] | None = None,
+                  preparations_cfg: dict | None = None) -> bytes:
+    """One YAML stream for a mutation, from each service's file [ARCH 8.3], after
+    its preparations (extension)."""
+    documents = [_preparation(name, preparations_cfg or {}) for name in prepare or []]
     for name in names:
         svc = services_cfg.get(name)
         if svc is None:
@@ -476,6 +519,10 @@ def _service_file(names: list[str], services_cfg: dict) -> bytes:
         if svc.files:
             document["files"] = {**(document.get("files") or {}),
                                  **_attached_files(name, svc.files)}
+        packages = getattr(svc, "packages", None)
+        if packages:
+            declared = parse_packages(document.get("packages"))
+            document["packages"] = declared + [p for p in packages if p not in declared]
         documents.append(document)
     text = yaml.safe_dump_all(documents, sort_keys=False, allow_unicode=True)
     parse_service_file(text)  # refuse what a node would refuse
@@ -576,10 +623,20 @@ def reflect() -> None:
                 doc.set_field(("service",), field_name, value, key=entry.name)
     if signed.mutations:
         doc.purge(("mutation",))
+        prepared: set[str] = set()
         for name, props in signed.in_force().items():  # a retired mutation is gone
+            prepare = prepare_names(props.service_file)
+            prepared.update(prepare)
             values = {"name": name, "services": signed.mutation_services(name),
                       "min_instances": props.min_instances, "max_instances": props.max_instances,
-                      "average_transmutation": props.average_transmutation_ms // 1000}
+                      "average_transmutation": props.average_transmutation_ms // 1000,
+                      "prepare": prepare}
             for field_name, value in values.items():
                 doc.set_field(("mutation",), field_name, value, key=name)
+        # The authority keeps its job files; another node learns the names only.
+        kept = doc.rows(("preparation",))
+        doc.purge(("preparation",))
+        for name in sorted(prepared | (set(kept) if node.authority.usc else set())):
+            for field_name, value in {**kept.get(name, {}), "name": name}.items():
+                doc.set_field(("preparation",), field_name, value, key=name)
     RUNTIME.config_store.save_now(doc)
