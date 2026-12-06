@@ -492,6 +492,26 @@ def keep_secondaries(system: System, device: str) -> str:
     return ""
 
 
+#: Metric of the route an address puts on a VLAN sub-interface, above the one
+#: of the physical interface (DHCP gives it 100, a static one 0... up to 1023).
+VLAN_ROUTE_METRIC = 1024
+
+
+def addr_add(address: str, device: str, vlan: int) -> list[str]:
+    """``ip addr add`` of *address* (with its prefix) on *device*.
+
+    On a VLAN sub-interface, the route of its prefix gets VLAN_ROUTE_METRIC.
+    Seen on VMs: a VIP 172.20.63.240/20 on eth0.30, its prefix the nodes' own
+    network, made a route there at metric 0, ahead of eth0's at 100: the
+    holder then reached the other nodes through VLAN 30 from the VIP, and no
+    longer heard them nor they it (two holders, no Raft quorum). The route of
+    the physical interface stays first; on a VLAN of its own prefix, the
+    address's route is the only one and the metric does not matter.
+    """
+    argv = ["ip", "addr", "add", address, "dev", device]
+    return argv + ["metric", str(VLAN_ROUTE_METRIC)] if vlan else argv
+
+
 #: What ``ip addr del`` says of an address that is no longer there.
 GONE = ("Cannot assign", "not exist", "Address not found")
 
@@ -663,7 +683,7 @@ class BalanceHost:
             if problem:
                 return None, [problem]
         errors = [e for e in [keep_secondaries(system, plan.device)] if e]
-        problem = system.run(["ip", "addr", "add", plan.vip, "dev", plan.device], None)
+        problem = system.run(addr_add(plan.vip, plan.device, plan.vlan), None)
         if problem and "exists" not in problem:
             return None, self._release(held) + [f"VIP {plan.vip} on {plan.device}: {problem}"]
         log.warning("[BALANCE] %s: VIP %s held on %s", plan.service, plan.vip, plan.device)

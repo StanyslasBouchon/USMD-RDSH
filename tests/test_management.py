@@ -57,7 +57,7 @@ def test_holder_takes_and_releases_the_address_on_its_vlan():
     plan = Plan("usd", "192.168.10.5/24", "eth0", 30)
     host.update([plan])
     assert fake.calls == ["ip link add link eth0 name eth0.30 type vlan id 30",
-                          "ip link set eth0.30 up", "ip addr add 192.168.10.5/24 dev eth0.30",
+                          "ip link set eth0.30 up", "ip addr add 192.168.10.5/24 dev eth0.30 metric 1024",
                           "arp eth0.30 192.168.10.5"]
     assert host.holds("usd") and saved[-1][0]["cidr"] == "192.168.10.5/24"
     fake.calls.clear()

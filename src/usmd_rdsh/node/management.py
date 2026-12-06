@@ -30,7 +30,7 @@ import sys
 from dataclasses import dataclass, field
 from typing import Callable
 
-from usmd_rdsh.node.balance import GONE, System, VlanLinks, keep_secondaries
+from usmd_rdsh.node.balance import GONE, System, VlanLinks, addr_add, keep_secondaries
 
 log = logging.getLogger("usmd_rdsh.management")
 
@@ -203,7 +203,7 @@ class ManagementHost:
             if problem:
                 return False, [problem]
         errors = [e for e in [keep_secondaries(system, plan.device)] if e]
-        problem = system.run(["ip", "addr", "add", plan.cidr, "dev", plan.device], None)
+        problem = system.run(addr_add(plan.cidr, plan.device, plan.vlan), None)
         if problem and "exists" not in problem:
             return False, self._release(plan) + [
                 f"{plan.scope.upper()} management address {plan.cidr} on {plan.device}: "
