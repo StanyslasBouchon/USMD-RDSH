@@ -387,6 +387,24 @@ class System:
         value + "\n", encoding="ascii")
 
 
+def keep_secondaries(system: System, device: str) -> str:
+    """Removing the first address of a subnet from an interface removes the other
+    addresses of that subnet too, unless ``promote_secondaries`` is set: a VIP or
+    management address leaving *device* must not take the others with it (on a VLAN
+    sub-interface the kernel default is 0). "" or the error."""
+    path = f"/proc/sys/net/ipv4/conf/{device}/promote_secondaries"
+    try:
+        if system.read(path) != "1":
+            system.write(path, "1")
+    except OSError as exc:
+        return f"{device}: promote_secondaries: {exc}"
+    return ""
+
+
+#: What ``ip addr del`` says of an address that is no longer there.
+GONE = ("Cannot assign", "not exist", "Address not found")
+
+
 @dataclass
 class VlanLinks:
     """VLAN sub-interfaces ``<interface>.<vlan>`` shared by the addresses on them
@@ -553,18 +571,19 @@ class BalanceHost:
             problem = self.links.acquire(system, plan.interface, plan.vlan, _user(plan))
             if problem:
                 return None, [problem]
+        errors = [e for e in [keep_secondaries(system, plan.device)] if e]
         problem = system.run(["ip", "addr", "add", plan.vip, "dev", plan.device], None)
         if problem and "exists" not in problem:
             return None, self._release(held) + [f"VIP {plan.vip} on {plan.device}: {problem}"]
         log.warning("[BALANCE] %s: VIP %s held on %s", plan.service, plan.vip, plan.device)
         problem = system.arp(plan.device, plan.address)
-        return held, [problem] if problem else []
+        return held, errors + ([problem] if problem else [])
 
     def _release(self, held: _Held) -> list[str]:
         system, plan = self.system, held.plan
         errors = []
         problem = system.run(["ip", "addr", "del", plan.vip, "dev", plan.device], None)
-        if problem and "Cannot assign" not in problem and "not exist" not in problem:
+        if problem and not any(gone in problem for gone in GONE):
             errors.append(f"VIP {plan.vip} off {plan.device}: {problem}")
         else:
             log.warning("[BALANCE] %s: VIP %s released from %s", plan.service, plan.vip,

@@ -30,7 +30,7 @@ import sys
 from dataclasses import dataclass, field
 from typing import Callable
 
-from usmd_rdsh.node.balance import System, VlanLinks
+from usmd_rdsh.node.balance import GONE, System, VlanLinks, keep_secondaries
 
 log = logging.getLogger("usmd_rdsh.management")
 
@@ -202,6 +202,7 @@ class ManagementHost:
             problem = self.links.acquire(system, plan.interface, plan.vlan, _user(plan))
             if problem:
                 return False, [problem]
+        errors = [e for e in [keep_secondaries(system, plan.device)] if e]
         problem = system.run(["ip", "addr", "add", plan.cidr, "dev", plan.device], None)
         if problem and "exists" not in problem:
             return False, self._release(plan) + [
@@ -210,13 +211,13 @@ class ManagementHost:
         log.warning("[MANAGEMENT] %s management address %s held on %s", plan.scope.upper(),
                     plan.cidr, plan.device)
         problem = system.arp(plan.device, plan.address)
-        return True, [problem] if problem else []
+        return True, errors + ([problem] if problem else [])
 
     def _release(self, plan: Plan) -> list[str]:
         system = self.system
         errors = []
         problem = system.run(["ip", "addr", "del", plan.cidr, "dev", plan.device], None)
-        if problem and "Cannot assign" not in problem and "not exist" not in problem:
+        if problem and not any(gone in problem for gone in GONE):
             errors.append(f"{plan.scope.upper()} management address {plan.cidr} off "
                           f"{plan.device}: {problem}")
         else:

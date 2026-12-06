@@ -223,3 +223,25 @@ def test_a_sub_interface_that_existed_is_never_deleted():
     assert managed.holds("usc") and not managed.held()[0]["created_link"]
     managed.stop()
     assert not any(c.startswith("ip link del") for c in fake.calls)
+
+
+def test_an_address_leaving_never_takes_the_others_of_its_subnet():
+    # Removing the first address of a subnet from a device removes the others too,
+    # unless promote_secondaries is set: the hosts set it on every device they use.
+    fake, links = FakeSystem(), VlanLinks()
+    managed = ManagementHost(system=fake.system(), links=links)
+    balanced = BalanceHost(system=fake.system(), links=links)
+    managed.update([Plan("usc", "192.168.10.6/24", "eth0", 30)])
+    balanced.update([BalancePlan("pg", "192.168.10.50/24", "eth0", 30, 5432, "tcp")])
+    assert fake.knobs == {"/proc/sys/net/ipv4/conf/eth0.30/promote_secondaries": "1"}
+    managed.update([Plan("usd", "192.168.10.5/24", "eth0")])
+    assert fake.knobs["/proc/sys/net/ipv4/conf/eth0/promote_secondaries"] == "1"
+
+
+def test_an_address_already_gone_is_released_without_error():
+    fake = FakeSystem()
+    managed = ManagementHost(system=fake.system())
+    managed.update([Plan("usc", "192.168.10.6/24", "eth0")])
+    fake.fail["ip addr del"] = "Error: ipv4: Address not found."
+    managed.update([])
+    assert managed.error == "" and not managed.holds("usc")
