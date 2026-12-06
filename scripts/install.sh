@@ -4,7 +4,8 @@
 # =============================================================================
 # Installs the USMD-RDSH node on a Linux machine:
 #   - A dedicated system user    : usmd
-#   - A Python virtualenv        : /opt/usmd/venv
+#   - A Python virtualenv        : /opt/usmd/venv (a link to venv-<date>,
+#                                  built aside, then swapped in)
 #   - The configuration          : /etc/usmd/usmd.yaml (the node rewrites it
 #                                  on each commit, so it owns /etc/usmd)
 #   - A data directory           : /var/lib/usmd (identity, keys, services)
@@ -249,20 +250,40 @@ success "Directories created."
 # ---------------------------------------------------------------------------
 # Virtualenv + package install
 # ---------------------------------------------------------------------------
+# ${VENV_DIR} is a link to a virtualenv built beside it (venv-<date>): the new
+# one is built while the node and 'usmd' keep using the current one, then the
+# link is swapped in one rename. A failed build leaves the installed node as it
+# was. A fresh virtualenv each time follows the Python chosen above.
+VENV_BUILD="${INSTALL_DIR}/venv-$(date +%Y%m%d%H%M%S)"
+rm -rf "${VENV_BUILD}"
+info "Creating virtualenv in '${VENV_BUILD}'..."
+"$PYTHON" -m venv "${VENV_BUILD}" \
+    || { rm -rf "${VENV_BUILD}"; die "venv creation failed (Debian/Ubuntu: apt install python3-venv)."; }
+
+info "Upgrading pip..."
+"${VENV_BUILD}/bin/pip" install --quiet --upgrade pip \
+    || { rm -rf "${VENV_BUILD}"; die "pip upgrade failed: the installed node is unchanged."; }
+
+info "Installing usmd-rdsh from '${SOURCE_DIR}'..."
+"${VENV_BUILD}/bin/pip" install --quiet --upgrade "${SOURCE_DIR}" \
+    || { rm -rf "${VENV_BUILD}"; die "usmd-rdsh install failed: the installed node is unchanged."; }
+
 if systemctl is-active --quiet usmd.service; then
     info "Stopping the running node for the upgrade..."
     systemctl stop usmd.service
 fi
 
-info "Creating virtualenv in '${VENV_DIR}'..."
-# --clear: the virtualenv follows the Python chosen above, even on an upgrade.
-"$PYTHON" -m venv --clear "${VENV_DIR}" || die "venv creation failed (Debian/Ubuntu: apt install python3-venv)."
-
-info "Upgrading pip..."
-"${VENV_DIR}/bin/pip" install --quiet --upgrade pip
-
-info "Installing usmd-rdsh from '${SOURCE_DIR}'..."
-"${VENV_DIR}/bin/pip" install --quiet --upgrade "${SOURCE_DIR}"
+info "Switching '${VENV_DIR}' to '${VENV_BUILD}'..."
+ln -sfn "$(basename "${VENV_BUILD}")" "${VENV_DIR}.link"
+if [[ -d "${VENV_DIR}" && ! -L "${VENV_DIR}" ]]; then
+    # First install with a link: the virtualenv was a plain directory.
+    mv "${VENV_DIR}" "${VENV_DIR}.old"
+fi
+mv -T "${VENV_DIR}.link" "${VENV_DIR}"
+rm -rf "${VENV_DIR}.old"
+for previous in "${INSTALL_DIR}"/venv-*; do
+    [[ "${previous}" == "${VENV_BUILD}" ]] || rm -rf "${previous}"
+done
 
 chown -R root:root "${INSTALL_DIR}"
 chmod -R o-w "${INSTALL_DIR}"
