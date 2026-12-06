@@ -1,6 +1,6 @@
 // The Ephemeral mutations page (#/ephemeral): write or load a job, check it,
 // sign it, run it here or deploy it batch by batch, and follow the results.
-// Loaded after the page's main script, whose helpers it uses (call, esc,
+// Loaded before the page's main script; it calls its helpers (call, esc,
 // pill, icon, toast, confirmDialog, pickFiles, bytesToB64, canWrite, fleet).
 "use strict";
 
@@ -22,6 +22,66 @@ const EPH_STATUS = {
 };
 const ephPill = (s) => { const [t, c] = EPH_STATUS[s] || [s || "?", ""]; return pill(t, c, true); };
 
+// ---- YAML colouring: a <pre> under the transparent textarea -------------
+const EPH_TOP = /^(name|packages|files|run|check)$/;
+const EPH_VARS = /(\$\{?[A-Za-z_]\w*\}?)/g;
+const ephVars = (html) => html.replace(EPH_VARS, '<span class="hl-b">$1</span>');
+
+function ephScalar(text) {
+  const t = text.trim();
+  if (!t) return esc(text);
+  const lead = text.slice(0, text.indexOf(t)), tail = text.slice(text.indexOf(t) + t.length);
+  let cls = "hl-v", inner = esc(t);
+  if (/^["']/.test(t)) { cls = "hl-str"; inner = ephVars(inner); }
+  else if (/^(true|false|yes|no|null|~)$/i.test(t)) cls = "hl-b";
+  else if (/^-?\d+(\.\d+)?$/.test(t)) cls = "hl-n";
+  else inner = ephVars(inner);
+  return esc(lead) + `<span class="${cls}">${inner}</span>` + esc(tail);
+}
+
+function ephValue(text) {
+  // The comment starts at a '#' preceded by a space, outside quotes.
+  let quote = null, cut = -1;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (quote) { if (c === quote) quote = null; continue; }
+    if (c === '"' || c === "'") quote = c;
+    else if (c === "#" && (i === 0 || /\s/.test(text[i - 1]))) { cut = i; break; }
+  }
+  const body = cut < 0 ? text : text.slice(0, cut), comment = cut < 0 ? "" : text.slice(cut);
+  const html = /^\s*[[{]/.test(body)
+    ? body.split(/([[\]{},])/).map(part => /^[[\]{},]$/.test(part) ? `<span class="hl-k">${part}</span>`
+        : /:\s/.test(part) ? part.replace(/^(\s*)([^:]+)(:)(.*)$/, (_, a, k, c, v) => `${esc(a)}<span class="hl-a">${esc(k)}</span>${c}${ephScalar(v)}`)
+        : ephScalar(part)).join("")
+    : ephScalar(body);
+  return html + (comment ? `<span class="hl-c">${esc(comment)}</span>` : "");
+}
+
+function ephYamlLine(line) {
+  if (/^\s*#/.test(line)) return `<span class="hl-c">${esc(line)}</span>`;
+  if (/^(---|\.\.\.)\s*$/.test(line)) return `<span class="hl-k">${esc(line)}</span>`;
+  const m = /^(\s*)((?:-\s+)*)(?:([A-Za-z_][\w.-]*)(\s*:)(?=\s|$))?(.*)$/.exec(line);
+  const [, indent, dashes, key, colon, rest] = m;
+  let html = indent + (dashes ? `<span class="hl-k">${esc(dashes)}</span>` : "");
+  if (key) html += `<span class="${!indent && !dashes && EPH_TOP.test(key) ? "hl-s" : "hl-a"}">${esc(key)}</span>${esc(colon)}`;
+  return html + ephValue(rest);
+}
+
+function ephHighlight() {
+  const text = $("eph-text").value;
+  $("eph-hl").innerHTML = (ephSigned(text) ? `<span class="hl-v">${esc(text)}</span>`
+    : text.split("\n").map(ephYamlLine).join("\n")) + "\n";
+  ephSyncScroll();
+}
+function ephSyncScroll() {
+  // The <pre> covers the textarea's visible area only (not its scrollbars),
+  // so both scroll the same distance and stay aligned to the last line.
+  const t = $("eph-text"), hl = $("eph-hl");
+  hl.style.width = `${t.clientWidth + 2 * t.clientLeft}px`;
+  hl.style.height = `${t.clientHeight + 2 * t.clientTop}px`;
+  hl.scrollTop = t.scrollTop; hl.scrollLeft = t.scrollLeft;
+}
+
 const eph = {
   data: null, files: [], check: null, checkError: "", timer: null, checkTimer: null,
   openJob: null, openLog: null, openDeployNode: null, busy: false, built: false,
@@ -32,7 +92,10 @@ function ephBuild() {
   eph.built = true;
   const text = $("eph-text");
   text.value = sessionStorage.getItem("usmd-eph-job") ?? EPH_TEMPLATE;
+  text.addEventListener("scroll", ephSyncScroll);
+  new ResizeObserver(ephSyncScroll).observe(text);
   text.addEventListener("input", () => {
+    ephHighlight();
     try { sessionStorage.setItem("usmd-eph-job", text.value); } catch { /* full */ }
     ephScheduleCheck();
   });
@@ -69,7 +132,7 @@ function ephBuild() {
     const key = tr.dataset.node;
     eph.openDeployNode = eph.openDeployNode === key ? null : key; ephDrawDeploys();
   };
-  ephDrawFiles();
+  ephDrawFiles(); ephHighlight();
 }
 
 const ephSigned = (t) => { const s = t.trim(); return !!s && !s.includes(":") && !/\s/.test(s); };
@@ -81,6 +144,7 @@ const ephRequest = (action, extra = {}) => ({
 function ephDrawFiles() {
   const signed = ephSigned($("eph-text").value);
   $("eph-text").classList.toggle("signed", signed);
+  $("eph-hl").classList.toggle("signed", signed);
   $("eph-attach").disabled = signed;
   $("eph-attach").title = signed ? "Un travail signé porte déjà ses fichiers : joignez-les avant de signer" : "";
   $("eph-files").innerHTML = eph.files.length
