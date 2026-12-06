@@ -153,8 +153,7 @@ class WebRouter:
             return self._page()
         if route in ("/static/capture.js", "/static/ephemeral.js") and method == "GET":
             script = resources.files("usmd_rdsh.web").joinpath(route.lstrip("/")).read_bytes()
-            return PageResponse(200, script, "text/javascript; charset=utf-8",
-                                {"Cache-Control": "no-cache"})  # fresh after an upgrade
+            return PageResponse(200, script, "text/javascript; charset=utf-8")
         if route == "/web/login" and method == "POST":
             return self._login(body, client)
         if route == "/web/login" and method == "GET":
