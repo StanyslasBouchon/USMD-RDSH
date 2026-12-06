@@ -126,6 +126,6 @@ end
 
 ## 5. En cas de problème
 
-`show usd management`, colonne *This node* : « elected, not held » suivi de la raison (nœud non Actif, `ip` indisponible, refus du noyau…). Les erreurs apparaissent aussi dans `journalctl -u usmd` avec le préfixe `[MANAGEMENT]`.
+`show usd management`, colonne *This node* : « elected, not held » suivi de la raison (nœud non Actif, `ip` indisponible, refus du noyau…). Les erreurs apparaissent aussi dans `journalctl -u usmd` avec le préfixe `[MANAGEMENT]` (`%MANAGEMENT-…`), en direct avec `journalctl -u usmd -f` : chaque message est écrit dans le journal dès qu'il est émis, comme dans `show logging`.
 
 Une étape qui exige un contournement (droits, interface introuvable…) est un défaut du code ou de l'installeur, à corriger plutôt qu'à documenter.
