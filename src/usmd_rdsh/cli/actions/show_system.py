@@ -12,7 +12,7 @@ import psutil
 from nan_actions import action
 
 from usmd_rdsh.cli.permissions import READ
-from usmd_rdsh.cli.runtime import RUNTIME, format_duration
+from usmd_rdsh.cli.runtime import RUNTIME, format_duration, machine_id
 from usmd_rdsh.cli.text import fields, printer, table
 from usmd_rdsh.node.crypto import b64u
 from usmd_rdsh.node.ncp.codec import Role
@@ -92,6 +92,7 @@ def _named(r: dict, which: str) -> str:
         permissions=[READ], cli_output=printer(lambda r: fields([
             ("Hostname", r["hostname"]),
             ("Node ID", r["node_id"]),
+            ("Machine ID", r["machine_id"] or "(unknown)"),
             ("State", r["state"]),
             ("Admitted", "yes" if r["admitted"] else "no"),
             ("Endorser", r["endorser"] or "-"),
@@ -113,7 +114,7 @@ async def show_node() -> dict:
     """Identity, declared state and keys of this node."""
     node = RUNTIME.node
     if node is None:
-        return {"hostname": RUNTIME.hostname(), "node_id": None}
+        return {"hostname": RUNTIME.hostname(), "node_id": None, "machine_id": machine_id()}
     from usmd_rdsh.node import addresses  # pylint: disable=import-outside-toplevel
 
     catalog = node.signed.catalog()
@@ -121,6 +122,7 @@ async def show_node() -> dict:
     return {
         "hostname": RUNTIME.hostname(),
         "node_id": node.node_id,
+        "machine_id": machine_id(),
         "state": state_text(node.state),
         "state_code": f"0x{node.state.value:04X}",
         "admitted": node.admitted,

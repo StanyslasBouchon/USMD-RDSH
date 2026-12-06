@@ -4,6 +4,10 @@ What a manager (NAN) draws as clusters: every node prints its own USD, and an
 elected usc-operator also lists the nodes of the other USDs of the USC
 [ARCH 12.5], as ``GET /web/fleet`` does for the web interface. The text
 form is for ``usmd -c`` over SSH; ``/web/shows`` gives the same as JSON.
+
+Each row carries the machine id (/etc/machine-id) of the host where the node
+runs, so a manager can attach the node to that server. Nodes do not exchange it:
+a row has it only for this node, and for the operator that listed another USD.
 """
 
 from __future__ import annotations
@@ -18,7 +22,7 @@ from usmd_rdsh.cli.permissions import READ
 from usmd_rdsh.cli.runtime import RUNTIME
 from usmd_rdsh.cli.text import fields, table
 
-_COLUMNS = [("usc", "USC"), ("usd", "USD"), ("id", "Node ID"), ("address", "Address"),
+_COLUMNS = [("usc", "USC"), ("usd", "USD"), ("id", "Node ID"), ("machine_id", "Machine ID"), ("address", "Address"),
             ("state", "State"), ("roles", "Operator roles"), ("mutation", "Mutation"),
             ("areas", "Areas")]
 
@@ -41,7 +45,7 @@ def _print(result: dict[str, Any]) -> None:
     emit("")
     rows = [{**n, "id": n["id"] + (" (self)" if n["id"] == result["self"] else ""),
              "usc": n["usc"] or "-", "roles": ", ".join(n["roles"]) or "-",
-             "mutation": n["mutation"] or "-", "areas": ", ".join(n["areas"]) or "-"}
+             "mutation": n["mutation"] or "-", "machine_id": n["machine_id"] or "-", "areas": ", ".join(n["areas"]) or "-"}
             for n in result["nodes"]]
     emit(table(rows, _COLUMNS))
     emit("")
@@ -82,6 +86,7 @@ async def show_topology() -> dict[str, Any]:
             scope, "usd (this USD, as its node table shows it)"),
         "usds": [u for u in usds if u],
         "nodes": [{"usc": uscn, "usd": n.get("usdn", ""), "id": n["id"],
+                   "machine_id": n.get("machine_id", ""),
                    "address": n.get("address", ""), "state": n.get("state", ""),
                    "roles": list(n.get("roles", [])), "mutation": n.get("mutation", ""),
                    "areas": list(n.get("areas", []))} for n in nodes],

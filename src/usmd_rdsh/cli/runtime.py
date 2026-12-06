@@ -110,6 +110,28 @@ class Runtime:  # pylint: disable=too-many-instance-attributes
         return time.time() - self.started_at
 
 
+#: Where systemd (then D-Bus) keeps the host's machine id, read in this order.
+MACHINE_ID_FILES = ("/etc/machine-id", "/var/lib/dbus/machine-id")
+
+
+def machine_id() -> str:
+    """The host's machine id (32 hex digits), or "" where it has none (Windows, a bare
+    container).
+
+    It names the Linux host the node runs on, so a manager (NAN) can attach the
+    node, a service hosted on that server, to the device it already knows.
+    """
+    for path in MACHINE_ID_FILES:
+        try:
+            with open(path, encoding="ascii") as handle:
+                text = handle.read().strip().lower()
+        except (OSError, UnicodeDecodeError):
+            continue
+        if len(text) == 32 and all(c in "0123456789abcdef" for c in text):
+            return text
+    return ""
+
+
 #: The one runtime of this process. ``main`` fills in ``node``, ``web`` and ``snmp``.
 RUNTIME = Runtime()
 

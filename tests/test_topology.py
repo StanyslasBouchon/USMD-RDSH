@@ -5,8 +5,9 @@ import asyncio
 from nan_runtime.log import reset_log_sink, set_log_sink
 from nan_runtime.state import StateDirectory
 
-from usmd_rdsh.cli.actions import topology
-from usmd_rdsh.cli.runtime import RUNTIME
+from usmd_rdsh.cli import runtime
+from usmd_rdsh.cli.actions import show_system, topology
+from usmd_rdsh.cli.runtime import RUNTIME, machine_id
 from usmd_rdsh.node.authority import Authority
 from usmd_rdsh.node.crypto import b64u
 from usmd_rdsh.node.ncp.codec import Area, Role, UscProperties, UsdProperties
@@ -72,3 +73,32 @@ def test_no_node_running_shows_nothing(tmp_path):  # pylint: disable=unused-argu
     RUNTIME.node = None
     result = asyncio.run(topology.show_topology())
     assert result["nodes"] == [] and result["usc"] == ""
+
+
+MACHINE = "0123456789abcdef0123456789abcdef"
+
+
+def _machine(tmp_path, monkeypatch, text):
+    path = tmp_path / "machine-id"
+    path.write_text(text, encoding="ascii")
+    monkeypatch.setattr(runtime, "MACHINE_ID_FILES", (str(tmp_path / "missing"), str(path)))
+
+
+def test_the_machine_id_is_read_from_the_host(tmp_path, monkeypatch):
+    _machine(tmp_path, monkeypatch, MACHINE.upper() + "\n")
+    assert machine_id() == MACHINE
+    _machine(tmp_path, monkeypatch, "not a machine id\n")
+    assert machine_id() == ""
+
+
+def test_show_node_and_show_topology_carry_the_machine_id(tmp_path, monkeypatch):
+    _machine(tmp_path, monkeypatch, MACHINE + "\n")
+    node = _node(tmp_path)
+    result, lines = _show(node)
+    assert result["nodes"][0]["machine_id"] == MACHINE
+    assert "Machine ID" in lines[-3] and MACHINE in lines[-3]
+    RUNTIME.node = node
+    try:
+        assert asyncio.run(show_system.show_node())["machine_id"] == MACHINE
+    finally:
+        RUNTIME.node = None

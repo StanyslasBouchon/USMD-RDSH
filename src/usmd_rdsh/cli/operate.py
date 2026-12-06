@@ -46,7 +46,7 @@ from nan_runtime.log import LogLevel, emit, log
 
 from usmd_rdsh.cli.control import run_line
 from usmd_rdsh.cli.permissions import READ, WRITE
-from usmd_rdsh.cli.runtime import RUNTIME
+from usmd_rdsh.cli.runtime import RUNTIME, machine_id
 from usmd_rdsh.node.ncp.codec import Role
 from usmd_rdsh.node.ncp.transport import NcpRemoteError, NcpTimeout
 from usmd_rdsh.node.states import State
@@ -89,20 +89,23 @@ def node_rows(node) -> list[dict[str, Any]]:
         seen.add(record.node_id)
         rows.append(_row(node, record.node_id, node.settings.address if own else record.address,
                          node.state if own else node.peer_state(entry.key),
-                         node.mutation if own else record.mutation, usdn, area_names))
+                         node.mutation if own else record.mutation, usdn, area_names,
+                         machine_id() if own else ""))
     if node.node_id not in seen:
         rows.insert(0, _row(node, node.node_id, node.settings.address, node.state,
-                            node.mutation, usdn, area_names))
+                            node.mutation, usdn, area_names, machine_id()))
     return rows
 
 
-def _row(node, node_id, address, state, mutation, usdn, area_names) -> dict[str, Any]:
+def _row(node, node_id, address, state, mutation, usdn, area_names,  # pylint: disable=too-many-arguments,too-many-positional-arguments
+         machine="") -> dict[str, Any]:
+    # Peers do not tell each other their machine id: only the answering node knows its own.
     areas = node.signed.areas_of_mutation(mutation) if mutation else set()
     return {"id": node_id, "address": address, "state": _name(State(state).name),
             "mutation": mutation, "areas": sorted(area_names.get(a, str(a)) for a in areas),
             "roles": sorted(_name(Role(r).name) for r, ids in node.operators.items()
                             if node_id in ids),
-            "usdn": usdn}
+            "usdn": usdn, "machine_id": machine}
 
 
 # ---------------------------------------------------------------------------
@@ -228,18 +231,19 @@ class Target:  # pylint: disable=too-many-instance-attributes
     roles: list[str] = field(default_factory=list)
     usdn: str = ""
     foreign: bool = False  # in another USD of the USC, reached through its operator
+    machine_id: str = ""  # known only for the node that answered the listing
 
     @classmethod
     def of(cls, row: dict[str, Any], foreign: bool = False) -> "Target":
         return cls(str(row.get("id", "")), str(row.get("address", "")),
                    str(row.get("state", "")), str(row.get("mutation", "")),
                    list(row.get("areas") or []), list(row.get("roles") or []),
-                   str(row.get("usdn", "")), foreign)
+                   str(row.get("usdn", "")), foreign, str(row.get("machine_id", "")))
 
     def row(self) -> dict[str, Any]:
         return {"id": self.node_id, "address": self.address, "state": self.state,
                 "mutation": self.mutation, "areas": self.areas, "roles": self.roles,
-                "usdn": self.usdn, "foreign": self.foreign}
+                "usdn": self.usdn, "foreign": self.foreign, "machine_id": self.machine_id}
 
 
 class OperateError(Exception):
