@@ -27,7 +27,13 @@ signed advertisement every ``balance-advert-interval`` (200 ms) on UDP 5223;
 the standby, once it has heard one, takes the VIP over by itself after three
 missed (gratuitous ARP, no Raft round), tells the holder (which yields) and
 asks the master to ratify (Balance_takeover), which makes it the owner of the
-next epoch. Connections in progress survive: the instance is chosen by a hash
+next epoch. A standby that took over but still hears the holder after three
+more intervals (the holder did not yield: it does not hear the standby) steps
+back, so that one node holds the VIP; the master, asked to ratify, either
+makes the standby the owner or confirms the owner in a new epoch. The holder
+keeps advertising from a thread while its event loop is held up (``ip`` and
+``nft`` run in it, as when a VIP moves to another VLAN), for at most
+``ADVERT_STALL_S``: a gap there is not a silent holder. Connections in progress survive: the instance is chosen by a hash
 of the client's address and port (the same on every holder, the instances
 listed in node id order), and the address substituted is the VIP itself (on
 the physical interface; in a VLAN the holder's own address, masquerade), so
@@ -65,6 +71,8 @@ import socket
 import struct
 import subprocess
 import sys
+import threading
+import time
 import hashlib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -96,6 +104,9 @@ ADVERT_VERSION = 1
 HELD, TAKEOVER = 0, 1  # advertisement kinds
 #: Missed advertisements before the standby takes the VIP over.
 MISSED = 3
+#: How long the advertisements go on from a thread while the event loop is
+#: held up; after that the holder counts as silent.
+ADVERT_STALL_S = 5.0
 MAX_ADVERT_BACKENDS = 40
 
 
@@ -332,6 +343,72 @@ class Advert:
 def advert(kind: int, service: int, epoch: int, sender: str,  # pylint: disable=too-many-arguments
            nodes: tuple[str, ...], key: SigningKey) -> bytes:
     return Advert(kind, service, epoch, sender, now_ms(), nodes).sign(key)
+
+
+#: One advertisement to send: (address, port), kind, service id, epoch, nodes.
+Pending = tuple[tuple[str, int], int, int, int, tuple[str, ...]]
+
+
+class AdvertKeeper:
+    """The holder's advertisements while its event loop is held up.
+
+    The loop sends them every interval and notes what it sent; ``ip`` and
+    ``nft`` run in that loop, and while they take long (a VIP moved to another
+    VLAN: the address released, the sub-interface made, the address held,
+    ARP) the standby would hear nothing and take the VIP over. This thread
+    sends the last noted advertisements again, freshly signed, once the loop
+    is late by half an interval, for at most *stall* seconds: a node whose loop
+    is stuck longer is silent.
+    """
+
+    def __init__(self, interval: float, sender: str, key: SigningKey,  # pylint: disable=too-many-arguments
+                 send: Callable[[bytes, tuple[str, int]], None],
+                 stall: float = ADVERT_STALL_S,
+                 clock: Callable[[], float] = time.monotonic) -> None:
+        self.interval, self.sender, self.key = interval, sender, key
+        self.send, self.stall, self.clock = send, stall, clock
+        self._pending: list[Pending] = []
+        self._noted = clock()
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def note(self, pending: list[Pending]) -> None:
+        """The event loop has just sent *pending* (possibly none)."""
+        with self._lock:
+            self._pending, self._noted = list(pending), self.clock()
+
+    def due(self) -> list[Pending]:
+        with self._lock:
+            late = self.clock() - self._noted
+            return list(self._pending) if 1.5 * self.interval < late <= self.stall else []
+
+    def tick(self) -> int:
+        """Send what is due; how many were sent."""
+        pending = self.due()
+        for to, kind, service, epoch, nodes in pending:
+            try:
+                self.send(advert(kind, service, epoch, self.sender, nodes, self.key), to)
+            except (OSError, ValueError):
+                continue
+        return len(pending)
+
+    def start(self) -> None:
+        if self._thread is None:
+            self._stop.clear()
+            self._thread = threading.Thread(target=self._run, name="balance-adverts",
+                                            daemon=True)
+            self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=2)
+            self._thread = None
+
+    def _run(self) -> None:
+        while not self._stop.wait(self.interval):
+            self.tick()
 
 
 def _run(argv: list[str], text: str | None = None) -> str:

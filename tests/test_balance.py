@@ -2,6 +2,7 @@
 # pylint: disable=protected-access
 
 import asyncio
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -521,6 +522,144 @@ def test_the_master_waits_for_a_balance_record_on_its_way(tmp_path):
         assert not await node.accept_takeover(node.node_id, 0x0D1, 1)
         assert not await node.elect_balance()
         assert raft.state.epoch == {0x0D1: 1}
+    asyncio.run(scenario())
+
+
+class _Clock:
+    def __init__(self, now=1000.0):
+        self.now = now
+
+    def __call__(self):
+        return self.now
+
+
+def test_the_keeper_advertises_while_the_loop_is_held_up():
+    clock, sent = _Clock(), []
+    keeper = balance.AdvertKeeper(0.2, OWNER, OWNER_KEY, lambda data, to: sent.append((data, to)),
+                                  clock=clock)
+    keeper.note([(("10.80.1.3", 5223), balance.HELD, 0x0D1, 3, (OWNER,))])
+    clock.now += 0.25
+    assert keeper.tick() == 0 and sent == []  # the loop is on time
+    clock.now += 0.5
+    assert keeper.tick() == 1
+    ((data, to),) = sent
+    ad, body, signature = balance.Advert.decode(data)
+    assert to == ("10.80.1.3", 5223) and (ad.kind, ad.epoch, ad.sender) == (balance.HELD, 3, OWNER)
+    assert balance.Advert.valid(OWNER_KEY.public, body, signature)
+    clock.now += balance.ADVERT_STALL_S
+    assert keeper.tick() == 0  # stuck for longer: the holder is silent
+    keeper.note([])  # the loop no longer holds anything
+    clock.now += 1
+    assert keeper.tick() == 0
+
+
+def test_the_owner_keeps_advertising_while_its_vip_moves_to_a_vlan(tmp_path):
+    """Seen on VMs: a new mutation version moved the VIP from eth0 to eth0.30;
+    ip and nft held the owner's loop up for 700 ms, and the standby took over."""
+    node, fake = _master(tmp_path)
+    _peer(node)
+    node.signed.mutations["db"] = MutationProperties(
+        "db", 1, 1000, 1, 3, PG_FILE.replace(b"vlan: 30", b"vlan: 0")).sign(node.authority.usc)
+    node.set_balance_owners({0x0D1: node.node_id}, 1, standby={0x0D1: OWNER},
+                            epochs={0x0D1: 3})
+    assert "ip addr add 192.168.1.50/24 dev eth0" in fake.calls
+    clock, sent = _Clock(), []
+    node._adverts = SimpleNamespace(sendto=lambda data, to: None)
+    node._advert_keeper = balance.AdvertKeeper(
+        node.advert_interval, node.node_id, node.identity.signing,
+        lambda data, to: sent.append(balance.Advert.decode(data)[0]), clock=clock)
+    node.tick_adverts()
+    run = fake.run
+
+    def slow(argv, text):  # each command a quarter of a second, the thread awake
+        clock.now += 0.25
+        node._advert_keeper.tick()
+        return run(argv, text)
+
+    fake.run = slow
+    node.balancer.system.run = slow
+    node.signed.mutations["db"] = MutationProperties("db", 2, 1000, 1, 3, PG_FILE).sign(
+        node.authority.usc)
+    node.refresh_balance()
+    assert "ip addr del 192.168.1.50/24 dev eth0" in fake.calls
+    assert "ip addr add 192.168.1.50/24 dev eth0.30" in fake.calls
+    assert sent and all(ad.kind == balance.HELD and ad.epoch == 3 for ad in sent)
+
+
+def _taken_over(tmp_path, monkeypatch):
+    node, fake = _standby(tmp_path)
+    clock = _Clock()
+    monkeypatch.setattr(time, "monotonic", clock)
+    node.on_advert(_advert(), "10.80.1.2")
+    clock.now += 0.7
+    node.tick_adverts(now=clock.now)
+    assert node.balance_takeover == {0x0D1: 3} and node.balancer.plans
+    return node, fake, clock
+
+
+def test_a_standby_steps_back_when_the_owner_goes_on_holding(tmp_path, monkeypatch):
+    """Seen on VMs: after the takeover both nodes held the VIP for 2 minutes."""
+    node, fake, clock = _taken_over(tmp_path, monkeypatch)
+    node.on_advert(_advert(), "10.80.1.2")  # the owner is back: it yields on hearing us
+    clock.now += 0.4
+    node.on_advert(_advert(), "10.80.1.2")
+    assert node.balance_takeover == {0x0D1: 3}  # not for long enough yet
+    clock.now += 0.2
+    node.on_advert(_advert(), "10.80.1.2")  # 600 ms on: it does not hear this node
+    assert node.balance_takeover == {} and node.balancer.plans == []
+    assert node.balance_holding() == set() and node.balance_contested == {}
+    assert "ip addr del 192.168.1.50/24 dev eth0.30" in fake.calls
+    assert any("stepped back" in e for e in node.events)
+    node.tick_adverts(now=clock.now + 0.3)  # the owner is heard: no new takeover
+    assert node.balance_takeover == {}
+    node.tick_adverts(now=clock.now + 0.7)  # silent again: taken over again
+    assert node.balance_takeover == {0x0D1: 3}
+
+
+def test_a_standby_keeps_the_vip_once_the_owner_yielded(tmp_path, monkeypatch):
+    node, _, clock = _taken_over(tmp_path, monkeypatch)
+    node.on_advert(_advert(), "10.80.1.2")  # sent before it heard this node
+    clock.now += 2  # then it yielded: nothing more
+    node.tick_adverts(now=clock.now)
+    node.on_advert(_advert(), "10.80.1.2")  # long after: not the same run of them
+    assert node.balance_takeover == {0x0D1: 3} and node.balancer.plans
+
+
+def test_the_master_owner_ratifies_as_it_yields(tmp_path):
+    async def scenario():
+        node, _ = _master(tmp_path)
+        _peer(node)
+        node._tasks = [asyncio.get_running_loop().create_future()]  # running
+        node._serving = lambda node_id: True
+        raft = node.raft
+        assert await raft.propose([balance_record(raft.term, 0x0D1, node.node_id),
+                                   standby_record(raft.term, 0x0D1, OWNER)], 5)
+        node._sync_balance()
+        assert node.balance_holding() == {0x0D1} and node.balance_epoch == {0x0D1: 1}
+        node.on_advert(_advert(kind=balance.TAKEOVER, epoch=1), "10.80.1.2")
+        assert node.balancer.plans == []
+        await until(lambda: raft.state.balance == {0x0D1: OWNER})
+        assert raft.state.epoch == {0x0D1: 2}
+        node._tasks[0].cancel()
+    asyncio.run(scenario())
+
+
+def test_the_master_rejects_a_takeover_by_a_node_not_active(tmp_path):
+    async def scenario():
+        node, _ = _master(tmp_path)
+        raft = node.raft
+        assert await raft.propose([balance_record(raft.term, 0x0D1, node.node_id),
+                                   standby_record(raft.term, 0x0D1, OWNER)], 5)
+        node._serving = lambda node_id: node_id == node.node_id
+        assert not await node.accept_takeover(OWNER, 0x0D1, 1)
+        # The owner confirmed in a new epoch: the takeover and the yield end.
+        assert raft.state.balance == {0x0D1: node.node_id} and raft.state.epoch == {0x0D1: 2}
+        assert raft.state.standby == {0x0D1: OWNER}
+        assert any("is rejected" in e for e in node.events)
+        assert not await node.accept_takeover(OWNER, 0x0D1, 1)  # an old epoch now
+        assert raft.state.epoch == {0x0D1: 2}
+        refused = [e for e in node.events if "refused" in e]
+        assert len(refused) == 2  # once per reason
     asyncio.run(scenario())
 
 
