@@ -409,6 +409,17 @@ def _check_management(node, usd: UsdProperties) -> None:
         if item.address in addresses:
             raise ValueError(f"{item.address} is a node's own address: the {item.scope.upper()} "
                              "management address moves from node to node, give it its own")
+        if item.vlan:
+            # As for a VIP in a VLAN: the holder would route the nodes' network
+            # to the VLAN and lose the other nodes (_check_vlan_vips).
+            net = ipaddress.IPv4Network(item.cidr, strict=False)
+            inside = sorted(a for a in addresses if _in(a, net))
+            if inside:
+                raise ValueError(
+                    f"the {item.scope.upper()} management address {item.cidr} in VLAN "
+                    f"{item.vlan} covers the node address(es) {', '.join(inside)}; an address "
+                    "in a VLAN needs a network of its own (management-vlan 0 puts it on the "
+                    "physical interface)")
         for area in usd.areas:
             net = ipaddress.IPv4Network(f"{area.prefix}/{area.length}", strict=False)
             if _in(item.address, net):

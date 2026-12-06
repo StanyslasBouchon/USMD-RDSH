@@ -245,3 +245,16 @@ def test_an_address_already_gone_is_released_without_error():
     fake.fail["ip addr del"] = "Error: ipv4: Address not found."
     managed.update([])
     assert managed.error == "" and not managed.holds("usc")
+
+
+def test_authority_refuses_a_vlan_address_covering_a_node(authority_node):
+    authority_node.settings.address = "192.168.10.1"
+    with pytest.raises(ValueError, match="covers the node address"):
+        _commit(UscConfig(), UsdConfig(name=USDN, management_address="192.168.10.5/24",
+                                       management_vlan=30))
+    assert authority_node.signed.usd is None
+    # Its own network in the VLAN, or the nodes' network without a VLAN: accepted.
+    _commit(UscConfig(management_address="192.168.10.6/24"),
+            UsdConfig(name=USDN, management_address="10.99.0.5/24", management_vlan=30))
+    assert [m.cidr for m in authority_node.management_addresses()] == [
+        "10.99.0.5/24", "192.168.10.6/24"]
