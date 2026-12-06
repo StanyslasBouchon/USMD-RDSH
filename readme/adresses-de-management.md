@@ -96,7 +96,7 @@ Test :
 
 1. Depuis Windows : `ping -t 172.27.187.200`.
 2. Sur le porteur : `sudo systemctl stop usmd`.
-3. Le ping s'interrompt, puis reprend quand le maître a élu un autre operator. **Note le temps de coupure** : c'est le point ARCH-12.6-7, encore « partial » dans la recette.
+3. Le ping s'interrompt, puis reprend quand le maître a élu un autre operator. Sur les VM de test (Default Switch Hyper-V, 3 nœuds), la coupure mesurée est d'environ 25 s (point ARCH-12.6-7 de la recette).
 4. Sur un nœud restant : `show usd operators` montre le nouvel élu, `show usd management` le nouveau porteur.
 5. Sur l'ancien porteur : `sudo systemctl start usmd`. Une fois Actif, s'il est toujours élu et a le plus petit identifiant, il reprend l'adresse. C'est le comportement prévu.
 
