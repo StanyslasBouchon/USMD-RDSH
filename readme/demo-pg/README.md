@@ -8,6 +8,8 @@ Un primaire et des réplicas en streaming, un par nœud, joignables par les clie
 | `pg.sh` | Démarrage, copie du primaire, suivi, promotion, sonde |
 | `pg.env` | Mots de passe, sources autorisées, seuil de promotion |
 
+Pour un cluster de production (VIP de gestion, rôle `dba`, gestion des bases et des droits, migration des services), voir [../cluster-postgres.md](../cluster-postgres.md).
+
 ## Ce que fait chaque nœud
 
 - **Premier nœud** : `initdb`. Il devient le primaire.

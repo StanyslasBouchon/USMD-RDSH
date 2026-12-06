@@ -7,8 +7,13 @@ expose: {port: 5432, protocol: tcp}
 balance: {vip: 172.27.191.240/20, port: 5432, vlan: 0, mode: snat}
 # Administration from the management network only (VLAN 99): held with the
 # balance VIP, reached from allow only, on port 5432 only, to the primary.
+# With it, set PG_APP_VIP in pg.env: dba is then refused from the balance VIP.
 # management: {vip: 10.99.0.40/24, port: 5432, vlan: 99, allow: [10.99.0.0/24]}
+packages: [postgresql]    # installed before build and update
 build:
+  # The package starts the system's own cluster on 5432: the instance needs it.
+  - command: sudo usmd-root systemctl disable --now postgresql
+    timeout: 60
   - command: '"$USMD_FILES_DIR/pg.sh" start'
     timeout: 900          # a replica copies the primary first
 check_health:

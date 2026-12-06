@@ -88,21 +88,54 @@ clone() {
 
 init_primary() {
     initdb -D "$PGDATA" -U postgres --auth-local=trust --auth-host=scram-sha-256 >/dev/null
-    for prefix in ${PG_ALLOW:-0.0.0.0/0}; do
-        printf 'host replication repl %s scram-sha-256\nhost all all %s scram-sha-256\n' \
-            "$prefix" "$prefix" >>"$PGDATA/pg_hba.conf"
-    done
     log "new cluster: this instance is the primary"
 }
 
-# Roles, passwords (pg.env may change them) and the application's database.
+# pg_hba.conf from pg.env, written at every start on every instance (a replica
+# promoted later has the same rules); pg.env changed and signed again: the
+# update sequence rewrites it and reloads.
+#   PG_ADMIN_ROLES are refused from PG_APP_VIP: with balance in snat on the
+#   physical interface, the instance sees the applications' connections coming
+#   from that VIP, and the management VIP's from the address of its holder.
+write_hba() {
+    hba="$PGDATA/pg_hba.conf"
+    {
+        echo "# Written by pg.sh from pg.env at every start: edit pg.env, not this file."
+        echo "local all all trust"
+        if [ -n "${PG_APP_VIP:-}" ]; then
+            for admin in ${PG_ADMIN_ROLES:-dba}; do
+                echo "host all $admin ${PG_APP_VIP%/*}/32 reject"
+            done
+        fi
+        for prefix in ${PG_ALLOW:-0.0.0.0/0}; do
+            echo "host replication repl $prefix scram-sha-256"
+            echo "host all all $prefix scram-sha-256"
+        done
+    } >"$hba.new"
+    if cmp -s "$hba.new" "$hba"; then rm -f "$hba.new"; return 0; fi
+    mv "$hba.new" "$hba"
+    if running; then sql "SELECT pg_reload_conf()" >/dev/null; fi
+    log "pg_hba.conf written from pg.env"
+}
+
+# role NAME ATTRIBUTES PASSWORD: created if missing, attributes and password set.
+role() {
+    sql "SELECT 1 FROM pg_roles WHERE rolname = '$1'" | grep -q 1 || sql "CREATE ROLE $1" >/dev/null
+    sql "ALTER ROLE $1 WITH $2 PASSWORD '$3'" >/dev/null
+}
+
+# Roles, passwords (pg.env may change them) and the optional demo database.
 roles() {
-    sql "SELECT 1 FROM pg_roles WHERE rolname = 'repl'" | grep -q 1 || sql "CREATE ROLE repl" >/dev/null
-    sql "ALTER ROLE repl WITH REPLICATION LOGIN PASSWORD '$PG_REPL_PASSWORD'" >/dev/null
-    sql "SELECT 1 FROM pg_roles WHERE rolname = 'app'" | grep -q 1 || sql "CREATE ROLE app" >/dev/null
-    sql "ALTER ROLE app WITH LOGIN PASSWORD '$PG_APP_PASSWORD'" >/dev/null
-    sql "SELECT 1 FROM pg_database WHERE datname = 'app'" | grep -q 1 || \
-        sql "CREATE DATABASE app OWNER app" >/dev/null
+    role repl "REPLICATION LOGIN" "$PG_REPL_PASSWORD"
+    # The administrator: creates roles and databases, owns nothing by default.
+    if [ -n "${PG_DBA_PASSWORD:-}" ]; then
+        role dba "LOGIN CREATEROLE CREATEDB" "$PG_DBA_PASSWORD"
+    fi
+    if [ -n "${PG_APP_PASSWORD:-}" ]; then
+        role app "LOGIN" "$PG_APP_PASSWORD"
+        sql "SELECT 1 FROM pg_database WHERE datname = 'app'" | grep -q 1 || \
+            sql "CREATE DATABASE app OWNER app" >/dev/null
+    fi
 }
 
 start() {
@@ -127,6 +160,7 @@ start() {
     else
         start_server  # a replica without primary: check decides whether it promotes
     fi
+    write_hba
     if is_primary; then roles; fi
 }
 
