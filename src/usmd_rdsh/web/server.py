@@ -42,7 +42,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import re
 import ssl
 from dataclasses import dataclass, field
 from http import HTTPStatus
@@ -58,12 +57,10 @@ from nan_actions.api.http_server import ApiHttpServer
 from nan_actions.api.ports import StaticApiSwitch
 from nan_actions.api.response import ApiResponse
 from nan_actions.api.token import ApiToken
-from nan_runtime.log import set_log_sink, reset_log_sink, strip_level_prefix
 
 from nan_actions.views.errors import ViewError
 
 from usmd_rdsh.cli import operate
-from usmd_rdsh.cli.confirm import reset_web_confirmation, web_confirmation
 from usmd_rdsh.web import config_forms, ephemeral, service_files, shows
 from usmd_rdsh.cli.permissions import READ, WRITE
 from usmd_rdsh.cli.runtime import RUNTIME
@@ -74,8 +71,6 @@ if TYPE_CHECKING:  # pragma: no cover
     from usmd_rdsh.cli.views.system import WebInterfaceConfig
 
 log = logging.getLogger("usmd_rdsh.web")
-
-_ANSI = re.compile(r"\x1b\[[0-9;]*m")
 
 
 @dataclass(frozen=True, slots=True)
@@ -453,20 +448,14 @@ class WebRouter:
                 self._shells.shell_for(actor).remote is None:
             return ApiResponse(200, {"output": [], "prompt": self._shells.prompt(actor)})
 
-        lines: list[str] = []
-        sink = set_log_sink(lambda text: lines.append(_ANSI.sub("", strip_level_prefix(text))))
-        answer, confirmation = web_confirmation(confirmed)
-        try:
-            await self._shells.shell_for(actor).execute_line(line)
-        finally:
-            reset_web_confirmation(confirmation)
-            reset_log_sink(sink)
+        # The same exchange as ``usmd -c`` over the socket, "failed" and "errors"
+        # included: a manager writing through this API sees a refused line.
+        from usmd_rdsh.cli.control import run_line  # pylint: disable=import-outside-toplevel
+
+        result = await run_line(self._shells.shell_for(actor), line, confirmed)
         log.info("[WEB] %s ran '%s'", actor.username, line)
-        return ApiResponse(200, {
-            "output": lines,
-            "prompt": self._shells.prompt(actor),
-            "needs_confirm": answer.asked and not confirmed,
-        })
+        return ApiResponse(200, {key: result[key] for key in
+                                 ("output", "prompt", "needs_confirm", "failed", "errors")})
 
 
 def self_signed_certificate(address: str) -> tuple[str, str]:

@@ -145,6 +145,9 @@ def test_web_console_respects_the_token_profile(factory):
 
     refused = asyncio.run(cli(monitor, "config system global"))
     assert "no such configuration node" in refused.body["output"][0]
+    # A manager writing through the API sees the refusal, as ``usmd -c`` does.
+    assert refused.body["failed"] is True
+    assert "no such configuration node" in refused.body["errors"][0]
 
     async def admin_session():
         await cli(admin, "config system global")
@@ -153,6 +156,7 @@ def test_web_console_respects_the_token_profile(factory):
 
     committed = asyncio.run(admin_session())
     assert committed.body["prompt"] == "web-node#"
+    assert committed.body["failed"] is False and committed.body["errors"] == []
 
     erase = asyncio.run(cli(admin, "write erase"))
     assert erase.body["needs_confirm"] is True
