@@ -408,6 +408,14 @@ async def show_usd_assignments() -> list[dict]:
             for (s, m), a in sorted(raft.state.assignments.items())]
 
 
+def run_result(sequence: str, ok: bool) -> str:
+    """How a sequence's last run reads. A probe that exits non-zero is an answer,
+    not a fault: this instance takes no clients (a replica, for example)."""
+    if ok:
+        return "ok"
+    return "no (not taking clients)" if sequence == "probe" else "FAILED"
+
+
 @action(cli="show mutation status", description="Hosted mutation, health and history",
         permissions=[READ], cli_output=printer(lambda r: fields([
             ("Mutation", r["mutation"] or "(none)"),
@@ -439,7 +447,7 @@ async def show_mutation_status() -> dict:
         "instances": node.instance_count(node.mutation) if node.mutation else 0,
         "bounds": f"{props.min_instances}..{props.max_instances or 'unbounded'}" if props else "",
         "health_failures": node.delegation.health_failures,
-        "runs": [f"  {svc} {seq}: {'ok' if r.ok else 'FAILED'} ({r.duration:.1f}s)"
+        "runs": [f"  {svc} {seq}: {run_result(seq, r.ok)} ({r.duration:.1f}s)"
                  for (svc, seq), r in node.runner.last.items()],
         "history": [f"  {t['at']} {t['from'] or '-'} -> {t['to'] or '-'} "
                     f"{'ok' if t['ok'] else 'failed'} {t['seconds']}s {t['reason']}"

@@ -166,7 +166,9 @@ async def show_processes() -> list[dict]:
     node = RUNTIME.node
     if node is None:
         return []
-    return [{"service": s, "sequence": q, "result": "ok" if r.ok else "FAILED",
+    from usmd_rdsh.cli.actions.catalog import run_result  # pylint: disable=import-outside-toplevel
+
+    return [{"service": s, "sequence": q, "result": run_result(q, r.ok),
              "duration": round(r.duration, 1)} for (s, q), r in node.runner.last.items()]
 
 
