@@ -93,8 +93,11 @@ PG_PROMOTE_AFTER=3
 - **Pas d'apostrophe** dans les mots de passe : `pg.sh` les place dans du SQL entre apostrophes.
 - **`PG_APP_PASSWORD` vide** : pas de base de démonstration `app`.
 - **`PG_ALLOW`** : les adresses que PostgreSQL voit, et seulement celles-là :
-  - les trois nœuds (la réplication ; et les connexions de la VIP de gestion, qui arrivent avec l'adresse du nœud porteur : `masquerade` dans le VLAN) ;
-  - la VIP applicative (en `snat` sur l'interface physique, les connexions des services arrivent avec cette adresse).
+  - les trois nœuds (la réplication ; et les connexions de la VIP de gestion, qui arrivent avec l'adresse du nœud porteur quand elle est dans un VLAN) ;
+  - la VIP applicative (en `snat` sur l'interface physique, les connexions des services arrivent avec cette adresse) ;
+  - la VIP de gestion elle-même si elle n'est pas dans un VLAN (`vlan: 0`) : ses connexions arrivent alors avec son adresse.
+
+  C'est vrai quelle que soit l'instance qui reçoit, celle du porteur comprise (chaîne `nat input` de `ip usmd_balance`).
 
   Toute autre machine du réseau qui viserait directement le port 5432 d'un nœud est refusée par `pg_hba`.
 - **`PG_APP_VIP`** : `pg.sh` écrit `host all dba 172.27.191.240/32 reject` en tête de `pg_hba.conf`. `dba` ne passe donc que par la VIP de gestion, ou depuis un nœud.
@@ -362,4 +365,4 @@ Comportement détaillé et testé : [demo-pg/README.md](demo-pg/README.md), § 7
 - **Filtrage des services internes** : PostgreSQL voit toutes les connexions de la VIP applicative avec la même adresse. Il ne peut donc pas distinguer un service d'un autre par son adresse. Chaque service a son propre compte et son mot de passe, et sa base est fermée aux autres (`REVOKE ALL … FROM PUBLIC`). Un filtrage par source se fait en amont de la VIP.
 - **Postes d'administration** : seulement dans le préfixe du VLAN de gestion (voir les prérequis).
 - **Pas de sauvegarde** : la réplication protège d'une panne de nœud, pas d'un `DROP` ni d'une erreur applicative. Prévoyez des `pg_dump` réguliers par la VIP de gestion, ou un outil de sauvegarde continue.
-- **Pas encore passé sur VM** : la VIP de gestion, `pg_hba` écrit à chaque démarrage et le rôle `dba` (recette EXPO-40, EXPO-42).
+- **Essayé sur VM sans VLAN seulement** : le Default Switch Hyper-V des VM de test ne transporte pas les VLAN. La VIP de gestion y a été essayée avec `vlan: 0` (recette EXPO-42, EXPO-46) ; le cas VLAN n'est vérifié que par les tests et par `nft -c`.

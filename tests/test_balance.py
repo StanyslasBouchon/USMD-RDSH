@@ -86,6 +86,28 @@ def test_connections_are_spread_by_hash_with_the_vip_substituted():
         "table ip usmd_balance\ndelete table ip usmd_balance\n"
 
 
+def test_the_owners_own_instance_sees_the_same_substituted_address():
+    """Delivered locally (DNAT to the owner's own SP VIP), a connection never
+    reaches postrouting: the input hook substitutes it the same way, or the
+    owner's instance would see the client and the others the VIP (seen on VM:
+    pg_hba's reject of dba from the balance VIP did not apply)."""
+    text = ruleset([PLAN])
+    chain = text[text.index("chain input {"):]
+    chain = chain[:chain.index("\n\t}")]
+    assert "type nat hook input priority 100;" in chain
+    assert "ct original ip daddr 192.168.1.50 snat ip to 192.168.1.50" in chain
+    # In a VLAN: no masquerade at input, the holder's own address, as named.
+    in_vlan = Plan("pg", "192.168.1.50/24", "eth0", 30, 5432, "tcp", PLAN.backends,
+                   me="192.168.1.11")
+    assert "ct original ip daddr 192.168.1.50 snat ip to 192.168.1.11" in ruleset([in_vlan])
+
+
+def test_no_instance_takes_clients_no_rule():
+    empty = Plan("pg", "192.168.1.50/24", "eth0", 0, 5432, "tcp")
+    assert ruleset([empty]) == ruleset([]) == \
+        "table ip usmd_balance\ndelete table ip usmd_balance\n"
+
+
 class FakeSystem:
     """What a BalanceHost does on the host, recorded."""
 

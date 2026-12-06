@@ -162,6 +162,13 @@ class Plan:  # pylint: disable=too-many-instance-attributes
         address (the instances may not reach the VLAN directly)."""
         return "masquerade" if self.vlan else f"snat ip to {self.address}"
 
+    def local_substitution(self) -> str:
+        """The same substitution for a connection the owner's own instance
+        takes: delivered locally, it never reaches postrouting, so it is made at
+        the input hook (no masquerade there: the holder's address, as named)."""
+        return f"snat ip to {self.me or self.address}" if self.vlan \
+            else f"snat ip to {self.address}"
+
     def sources(self) -> str:
         """The match on the allowed sources, "" when any may connect."""
         return f"ip saddr {{ {', '.join(self.allow)} }} " if self.allow else ""
@@ -228,6 +235,13 @@ def ruleset(plans: list[Plan], served: list[Served] | None = None) -> str:
                       "\tchain postrouting {",
                       "\t\ttype nat hook postrouting priority 100; policy accept;",
                       *[f"\t\tct original ip daddr {plan.address} {plan.substitution()} "
+                        f"comment \"{plan.service}\"" for plan, _ in rules],
+                      "\t}",
+                      # The owner's own instance: delivered locally, not routed;
+                      # it must see the same address as the other instances.
+                      "\tchain input {",
+                      "\t\ttype nat hook input priority 100; policy accept;",
+                      *[f"\t\tct original ip daddr {plan.address} {plan.local_substitution()} "
                         f"comment \"{plan.service}\"" for plan, _ in rules],
                       "\t}"]
         lines.append("}")
