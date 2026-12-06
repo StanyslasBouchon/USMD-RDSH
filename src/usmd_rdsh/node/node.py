@@ -226,7 +226,16 @@ class Node(NcpHandlers):  # pylint: disable=too-many-instance-attributes,too-man
         self.balance_heard: dict[int, tuple[int, float]] = {}  # as standby: (epoch, when)
         self.balance_advert_nodes: dict[int, tuple[str, ...]] = {}  # last advertised
         self.balance_seen: dict[tuple[int, str], int] = {}  # (service, sender) -> timestamp
+        #: As a standby that took over: (first, last) HELD heard since from the
+        #: owner, which did not yield; it steps back when they go on.
+        self.balance_contested: dict[int, tuple[float, float]] = {}
+        self._takeover_refused: dict[int, tuple[int, str]] = {}  # master: logged once
         self._adverts: asyncio.DatagramTransport | None = None
+        #: Advertisements go out from the node's own address (a VIP on the same
+        #: network must not become their source), also from the keeper's thread.
+        self._advert_out: socket.socket | None = None
+        self._advert_out_address = ""
+        self._advert_keeper: balance.AdvertKeeper | None = None
         self.balance_status: dict[tuple[int, str], int] = {}  # (service id, node) -> status
         self._balance_default: tuple[str, str] | None = None  # (address, its interface)
         #: VLAN sub-interfaces, shared by the balance VIPs and the management addresses.
@@ -455,9 +464,15 @@ class Node(NcpHandlers):  # pylint: disable=too-many-instance-attributes,too-man
             await self.raft.stop()
         if self.ncp:
             self.ncp.close()
+        if self._advert_keeper is not None:
+            self._advert_keeper.stop()
+            self._advert_keeper = None
         if self._adverts is not None:
             self._adverts.close()
             self._adverts = None
+        if self._advert_out is not None:
+            self._advert_out.close()
+            self._advert_out = None
         self.management_host.stop()  # the next operator takes the management addresses
         await self.stop_sp()
 
@@ -1677,6 +1692,8 @@ class Node(NcpHandlers):  # pylint: disable=too-many-instance-attributes,too-man
         for marks in (self.balance_takeover, self.balance_yielded):
             for service_id in [s for s, e in marks.items() if self.balance_epoch.get(s) != e]:
                 del marks[service_id]
+        for service_id in [s for s in self.balance_contested if s not in self.balance_takeover]:
+            del self.balance_contested[service_id]
         self.refresh_balance()
 
     def _sync_balance(self) -> None:
@@ -1892,11 +1909,48 @@ class Node(NcpHandlers):  # pylint: disable=too-many-instance-attributes,too-man
             self.event(f"Balance advertisements: UDP {self.settings.balance_advert_port} "
                        f"unavailable ({exc}); a balance VIP fails over through the master "
                        "only", logging.ERROR)
+            return
+        self._open_advert_out()
+        self._advert_keeper = balance.AdvertKeeper(self.advert_interval, self.node_id,
+                                                   self.identity.signing, self._emit_advert)
+        self._advert_keeper.start()
+
+    def _open_advert_out(self) -> None:
+        """A socket bound to the node's address: the kernel would otherwise pick
+        the source by route, and a VIP whose prefix covers the nodes' network
+        (in a VLAN, say) can become it - the receiver drops an advertisement
+        that does not come from the sender's address."""
+        old, self._advert_out = self._advert_out, None
+        if old is not None:
+            old.close()
+        out = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        out.setblocking(False)
+        try:
+            out.bind((self.settings.address, 0))
+        except OSError:
+            pass  # not an address of this host: the kernel picks the source
+        self._advert_out, self._advert_out_address = out, self.settings.address
+
+    def _emit_advert(self, data: bytes, to: tuple[str, int]) -> None:
+        out = self._advert_out
+        if out is not None:
+            try:
+                out.sendto(data, to)
+            except OSError:
+                pass  # a lost datagram, like any other
+        elif self._adverts is not None:
+            self._adverts.sendto(data, to)
+
+    def _advert_target(self, node_id: str) -> tuple[str, int] | None:
+        entry = self.tables.nodes.by_id(node_id)
+        if entry is None or (self._adverts is None and self._advert_out is None):
+            return None
+        return (entry.record.address, self.settings.balance_advert_port)
 
     def _send_advert(self, node_id: str, data: bytes) -> None:
-        entry = self.tables.nodes.by_id(node_id)
-        if self._adverts is not None and entry is not None:
-            self._adverts.sendto(data, (entry.record.address, self.settings.balance_advert_port))
+        to = self._advert_target(node_id)
+        if to is not None:
+            self._emit_advert(data, to)
 
     async def _advert_loop(self) -> None:
         while True:
@@ -1907,8 +1961,11 @@ class Node(NcpHandlers):  # pylint: disable=too-many-instance-attributes,too-man
         """The holder advertises each VIP to the other of the pair; a standby that
         heard its owner and then misses MISSED advertisements takes the VIP over."""
         now = time.monotonic() if now is None else now
+        if self._advert_out is not None and self._advert_out_address != self.settings.address:
+            self._open_advert_out()  # the node has a new address
         held = {p.service: p for p in self.balancer.plans}  # both VIPs list the same nodes
         catalog = self.signed.catalog()
+        sent: list[balance.Pending] = []
         for service_id in sorted(self.balance_holding()):
             entry = catalog.get(service_id)
             plan = held.get(entry.name) if entry is not None else None
@@ -1919,9 +1976,13 @@ class Node(NcpHandlers):  # pylint: disable=too-many-instance-attributes,too-man
                 kind, peer = balance.HELD, self.balance_standby.get(service_id)
             else:
                 kind, peer = balance.TAKEOVER, self.balance_owners.get(service_id)
-            if peer and peer != self.node_id:
-                self._send_advert(peer, balance.advert(kind, service_id, epoch, self.node_id,
-                                                       plan.nodes, self.identity.signing))
+            to = self._advert_target(peer) if peer and peer != self.node_id else None
+            if to is not None:
+                self._emit_advert(balance.advert(kind, service_id, epoch, self.node_id,
+                                                 plan.nodes, self.identity.signing), to)
+                sent.append((to, kind, service_id, epoch, plan.nodes))
+        if self._advert_keeper is not None:
+            self._advert_keeper.note(sent)  # what to go on with if the loop is held up
         limit = balance.MISSED * self.advert_interval
         for service_id, standby in sorted(self.balance_standby.items()):
             epoch = self.balance_epoch.get(service_id)
@@ -1957,20 +2018,46 @@ class Node(NcpHandlers):  # pylint: disable=too-many-instance-attributes,too-man
             if ad.service not in self.balance_heard:
                 self.event(f"Standby of the balance VIP of service {ad.service:03x}: "
                            f"{owner} is heard")
-            self.balance_heard[ad.service] = (epoch, time.monotonic())
+            now = time.monotonic()
+            self.balance_heard[ad.service] = (epoch, now)
             self.balance_advert_nodes[ad.service] = ad.nodes
+            if self.balance_takeover.get(ad.service) == epoch:
+                self._contested(ad.service, epoch, owner, now)
         elif ad.kind == balance.TAKEOVER and ad.sender == standby and owner == self.node_id \
                 and self.balance_yielded.get(ad.service) != epoch:
             self.balance_yielded[ad.service] = epoch
             self.event(f"Balance VIP of service {ad.service:03x}: {standby} took it over, "
                        "released here", logging.WARNING)
             self.refresh_balance()
+            if self.raft is not None and self.raft.is_leader:
+                # The master is the owner that yielded: it ratifies at once.
+                self._soon(self.accept_takeover(standby, ad.service, epoch))
+
+    def _contested(self, service_id: int, epoch: int, owner: str, now: float) -> None:
+        """The owner still advertises the VIP this node took over (it stalled,
+        then came back): it yields when it hears this node. When it goes on
+        advertising for MISSED intervals, it does not hear this node, and this
+        node steps back - one holder, the one the master elected, until the
+        master decides otherwise."""
+        limit = balance.MISSED * self.advert_interval
+        first, last = self.balance_contested.get(service_id, (now, now))
+        if now - last > limit:
+            first = now  # an old one: the owner had stopped since
+        self.balance_contested[service_id] = (first, now)
+        if now - first < limit:
+            return
+        del self.balance_takeover[service_id]
+        del self.balance_contested[service_id]
+        self.event(f"Balance VIP of service {service_id:03x}: {owner} still holds it "
+                   f"(epoch {epoch}), stepped back", logging.WARNING)
+        self.refresh_balance()
 
     def take_vip_over(self, service_id: int, epoch: int) -> None:
         """The standby holds the VIP at once and spreads the connections over the
         instances the owner last advertised, then tells the owner and the master."""
         owner = self.balance_owners.get(service_id, "")
         self.balance_takeover[service_id] = epoch
+        self.balance_contested.pop(service_id, None)
         for node_id in self.balance_advert_nodes.get(service_id, ()):
             if node_id != self.node_id:
                 self.balance_status[(service_id, node_id)] = balance.TAKES_CLIENTS
@@ -2009,20 +2096,43 @@ class Node(NcpHandlers):  # pylint: disable=too-many-instance-attributes,too-man
         if raft is None or not raft.is_leader:
             return False
         state = raft.state
-        if state.standby.get(service_id) != node_id or state.epoch.get(service_id) != epoch \
-                or not self._serving(node_id):
-            return False
         if raft.balance_pending(service_id):
             # Already decided, not yet applied (the commit lags, as after a
             # master's election): asked again, it would bump the epoch twice.
             return False
+        if state.standby.get(service_id) != node_id or state.epoch.get(service_id) != epoch:
+            # An earlier decision: the epoch has moved on, which ends the
+            # takeover once the node knows it (a voter reads it in its log).
+            self._refuse_takeover(node_id, service_id, epoch, "not the standby of this epoch")
+            self._soon(self.announce_balance())
+            return False
+        if not self._serving(node_id):
+            # Rejected: the owner, still serving, is confirmed in a new epoch,
+            # which ends the takeover and the owner's yield alike.
+            owner = state.balance.get(service_id)
+            self._refuse_takeover(node_id, service_id, epoch, "not Active")
+            if owner and self._serving(owner) and await raft.propose(
+                    [balance_record(raft.term, service_id, owner)], 5):
+                self.event(f"{owner} keeps the balance VIP of service {service_id:03x}: "
+                           f"the takeover by {node_id} is rejected", logging.WARNING)
+                self._sync_balance()
+                self._soon(self.announce_balance())
+            return False
         if not await raft.propose([balance_record(raft.term, service_id, node_id)], 5):
             return False
+        self._takeover_refused.pop(service_id, None)
         self.event(f"{node_id} holds the balance VIP of service {service_id:03x}: its "
                    "takeover is ratified", logging.WARNING)
         self._sync_balance()
         self._soon(self.announce_balance())
         return True
+
+    def _refuse_takeover(self, node_id: str, service_id: int, epoch: int, why: str) -> None:
+        """Logged once per service, epoch and reason: the standby asks every 2 s."""
+        if self._takeover_refused.get(service_id) != (epoch, why):
+            self._takeover_refused[service_id] = (epoch, why)
+            self.event(f"Takeover of the balance VIP of service {service_id:03x} by "
+                       f"{node_id} (epoch {epoch}) refused: {why}")
 
     async def elect_operators(self, inactive_since: dict[tuple[int, str], float]) -> bool:
         """The master's side [ARCH 12.4]; at most one change per call, True when made.
