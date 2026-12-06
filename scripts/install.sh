@@ -183,8 +183,20 @@ else
             if [[ -x "${standalone}/bin/python3" ]] && python_ok "${standalone}/bin/python3"; then
                 info "Using the standalone Python of the scp bundle (${standalone}), copied to ${INSTALL_DIR}/python"
                 install -d -m 755 "${INSTALL_DIR}"
-                rm -rf "${INSTALL_DIR}/python"
-                cp -a "${standalone}" "${INSTALL_DIR}/python"
+                # The running node and 'usmd' use this Python: never leave it
+                # missing or half-copied (cp -a keeps each directory at 700
+                # until it is done). Copy aside, open it to the service user
+                # and to operators, then swap it in by renames (an unchanged
+                # copy is left alone).
+                if ! diff -rq --no-dereference "${standalone}" "${INSTALL_DIR}/python" &>/dev/null; then
+                    rm -rf "${INSTALL_DIR}/python.new" "${INSTALL_DIR}/python.old"
+                    cp -a "${standalone}" "${INSTALL_DIR}/python.new"
+                    chmod -R u+rwX,go+rX,go-w "${INSTALL_DIR}/python.new"
+                    [[ -e "${INSTALL_DIR}/python" ]] && mv "${INSTALL_DIR}/python" "${INSTALL_DIR}/python.old"
+                    mv "${INSTALL_DIR}/python.new" "${INSTALL_DIR}/python"
+                    rm -rf "${INSTALL_DIR}/python.old"
+                fi
+                chmod -R u+rwX,go+rX,go-w "${INSTALL_DIR}/python"
                 PYTHON="${INSTALL_DIR}/python/bin/python3"
                 break
             fi
