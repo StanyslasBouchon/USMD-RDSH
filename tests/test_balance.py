@@ -143,7 +143,7 @@ def test_owner_takes_and_releases_the_vip_on_its_vlan():
     host.update([plan])
     assert fake.calls[:4] == [
         "ip link add link eth0 name eth0.30 type vlan id 30", "ip link set eth0.30 up",
-        "ip addr add 192.168.1.50/24 dev eth0.30", "arp eth0.30 192.168.1.50"]
+        "ip addr add 192.168.1.50/24 dev eth0.30 metric 1024", "arp eth0.30 192.168.1.50"]
     assert fake.calls[4].startswith("nft -f - <") and "60209" in fake.calls[4]
     assert fake.knobs["/proc/sys/net/ipv4/conf/eth0.30/forwarding"] == "1"
     assert host.error == "" and saved[-1] == [{"vip": "192.168.1.50/24", "interface": "eth0",
@@ -166,6 +166,13 @@ def test_an_existing_vlan_is_used_and_kept():
     assert host.error == ""
     host.update([])
     assert "ip link del eth0.30" not in fake.calls  # the administrator's, not ours
+
+
+def test_a_vlan_address_leaves_the_physical_route_first():
+    """Seen on VMs: a /20 VIP on eth0.30 covering the nodes' network took
+    their traffic into VLAN 30 (route at metric 0, eth0's at 100)."""
+    assert balance.addr_add("172.20.63.240/20", "eth0", 0) ==         ["ip", "addr", "add", "172.20.63.240/20", "dev", "eth0"]
+    assert balance.addr_add("172.20.63.240/20", "eth0.30", 30) ==         ["ip", "addr", "add", "172.20.63.240/20", "dev", "eth0.30", "metric", "1024"]
 
 
 def test_a_refused_vip_is_reported_and_retried():
@@ -319,7 +326,7 @@ def test_master_elects_the_owner_which_holds_the_vip(tmp_path):
         (plan,) = node.balancer.plans
         assert (plan.device, plan.address, plan.backends) == \
             ("eth0.30", "192.168.1.50", (("10.80.0.20", 5432),))  # its own instance, directly
-        assert "ip addr add 192.168.1.50/24 dev eth0.30" in fake.calls
+        assert "ip addr add 192.168.1.50/24 dev eth0.30 metric 1024" in fake.calls
         node.probes["pg"] = False  # a replica: healthy, takes no clients
         assert node.balance_answer(0x0D1) == balance.NO_CLIENTS
         node.refresh_balance()
@@ -471,7 +478,7 @@ def test_the_standby_takes_the_vip_over_once_the_owner_is_silent(tmp_path):
     expected = sorted([(OWNER, ("10.80.1.2", 60209)), (node.node_id, ("10.80.0.20", 5432))])
     assert plan.backends == tuple(b for _, b in expected)
     assert plan.nodes == tuple(n for n, _ in expected)
-    assert "ip addr add 192.168.1.50/24 dev eth0.30" in fake.calls
+    assert "ip addr add 192.168.1.50/24 dev eth0.30 metric 1024" in fake.calls
     assert any("taken over from" in e for e in node.events)
     # The master's next decision ends the takeover: this node owns epoch 4.
     node.set_balance_owners({0x0D1: node.node_id}, 2, epochs={0x0D1: 4})
@@ -604,7 +611,7 @@ def test_the_owner_keeps_advertising_while_its_vip_moves_to_a_vlan(tmp_path):
         node.authority.usc)
     node.refresh_balance()
     assert "ip addr del 192.168.1.50/24 dev eth0" in fake.calls
-    assert "ip addr add 192.168.1.50/24 dev eth0.30" in fake.calls
+    assert "ip addr add 192.168.1.50/24 dev eth0.30 metric 1024" in fake.calls
     assert sent and all(ad.kind == balance.HELD and ad.epoch == 3 for ad in sent)
 
 
@@ -834,8 +841,8 @@ def test_the_owner_holds_the_management_vip_in_its_vlan(tmp_path):
         assert (managed.device, managed.port, managed.mode, managed.allow) == \
             ("eth0.99", 5433, "snat", ("10.99.0.0/24", "10.98.1.7/32"))
         assert managed.backends == (("10.80.0.20", 5432),)  # the same instance, directly
-        assert "ip addr add 10.99.0.40/24 dev eth0.99" in fake.calls
-        assert "ip addr add 192.168.1.50/24 dev eth0.30" in fake.calls
+        assert "ip addr add 10.99.0.40/24 dev eth0.99 metric 1024" in fake.calls
+        assert "ip addr add 192.168.1.50/24 dev eth0.30 metric 1024" in fake.calls
         RUNTIME.node = node
         try:
             rows = {r["vip"]: r for r in balance_rows()}
