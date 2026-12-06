@@ -167,6 +167,23 @@ def test_trap_receivers_are_checked():
         parse_receivers(["nms.example:162"])
 
 
+def test_a_second_commit_listens_again_on_the_same_port():
+    """A commit that changes the agent closes its socket and binds the same port
+    again at once: the old socket is released a loop turn after close()."""
+    agent = SnmpAgent(snapshot=lambda **_kw: mib.Snapshot.of(dict(PAIRS)))
+    port = _free_port()
+    loop = asyncio.new_event_loop()
+    try:
+        for community in ("public", "other", "third"):
+            loop.run_until_complete(agent.reconfigure(SnmpConfig(
+                status=True, listen_address="127.0.0.1", port=port, community=community)))
+            assert agent.listening and agent.error == "", agent.error
+            assert agent.address == f"127.0.0.1:{port}"
+    finally:
+        loop.run_until_complete(agent.stop())
+        loop.close()
+
+
 def test_agent_serves_udp_and_sends_traps():
     """Bind on loopback, walk over UDP, and receive coldStart then a state change."""
     receiver = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)

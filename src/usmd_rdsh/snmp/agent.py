@@ -28,6 +28,7 @@ notifications of USMD-MIB as the node changes.
 from __future__ import annotations
 
 import asyncio
+import errno
 import hmac
 import ipaddress
 import logging
@@ -56,6 +57,9 @@ WATCH_INTERVAL = 5.0
 HOST_INTERVAL = 5.0
 TRAP_PORT = 162
 ENGINE_FILE = "snmp-engine.json"
+BIND_ATTEMPTS = 20
+BIND_RETRY = 0.1
+ADDRESS_IN_USE = (errno.EADDRINUSE, 10048)  # 10048: WSAEADDRINUSE on Windows
 
 
 def parse_managers(items: list[str]) -> list[ipaddress.IPv4Network]:
@@ -138,9 +142,16 @@ class _Protocol(asyncio.DatagramProtocol):
     def __init__(self, agent: SnmpAgent) -> None:
         self.agent = agent
         self.transport: asyncio.DatagramTransport | None = None
+        self.closed: asyncio.Future = asyncio.get_running_loop().create_future()
 
     def connection_made(self, transport) -> None:  # type: ignore[override]
         self.transport = transport
+
+    def connection_lost(self, exc: Exception | None) -> None:
+        # The loop releases the socket here, a turn after close(): a new bind
+        # to the same port before this point fails with EADDRINUSE.
+        if not self.closed.done():
+            self.closed.set_result(None)
 
     def datagram_received(self, data: bytes, addr: tuple[str, int]) -> None:
         reply = self.agent.handle(data, addr[0])
@@ -281,10 +292,8 @@ class SnmpAgent:  # pylint: disable=too-many-instance-attributes,too-many-public
             if not config.status:
                 log.info("[SNMP] Agent disabled")
                 return
-            loop = asyncio.get_running_loop()
             try:
-                transport, _ = await loop.create_datagram_endpoint(
-                    lambda: _Protocol(self), local_addr=(config.listen_address, config.port))
+                transport = await self._bind(config.listen_address, config.port)
             except OSError as exc:
                 self.error = f"cannot bind UDP {config.listen_address}:{config.port}: {exc}"
                 log.error("[SNMP] %s", self.error)
@@ -303,6 +312,21 @@ class SnmpAgent:  # pylint: disable=too-many-instance-attributes,too-many-public
                 self._watched = None
                 self._tasks.append(asyncio.create_task(self._watch(), name="snmp-watch"))
 
+    async def _bind(self, address: str, port: int) -> asyncio.DatagramTransport:
+        """Bind the UDP socket, trying again for a short while when the port is
+        still held (by the socket just closed, or one still going away)."""
+        loop = asyncio.get_running_loop()
+        for attempt in range(BIND_ATTEMPTS):
+            try:
+                transport, _ = await loop.create_datagram_endpoint(
+                    lambda: _Protocol(self), local_addr=(address, port))
+                return transport  # type: ignore[return-value]
+            except OSError as exc:
+                if exc.errno not in ADDRESS_IN_USE or attempt == BIND_ATTEMPTS - 1:
+                    raise
+                await asyncio.sleep(BIND_RETRY)
+        raise AssertionError("unreachable")
+
     async def _stop(self) -> None:
         tasks, self._tasks = self._tasks, []
         for task in tasks:
@@ -315,7 +339,13 @@ class SnmpAgent:  # pylint: disable=too-many-instance-attributes,too-many-public
         transport, self._transport = self._transport, None
         self._address = None
         if transport is not None:
+            protocol = transport.get_protocol()
             transport.close()
+            if isinstance(protocol, _Protocol):
+                try:
+                    await asyncio.wait_for(asyncio.shield(protocol.closed), 2)
+                except asyncio.TimeoutError:
+                    log.warning("[SNMP] UDP socket still not released after 2 s")
 
     async def stop(self) -> None:
         """Stop answering, at shutdown."""
