@@ -868,3 +868,28 @@ def test_a_management_vip_alone_is_elected_and_held(tmp_path):
         assert any("10.99.0.40/24" in e for e in node.events)
         assert not any("192.168.1.50" in c for c in fake.calls)
     asyncio.run(scenario())
+
+
+def test_a_vip_in_a_vlan_may_not_cover_a_node_address():
+    """Seen on VM: .242/20 in VLAN 30 while the nodes are in that /20 - the
+    holder routed the nodes' network to eth0.30 and a replica, cut off,
+    promoted itself. The authority refuses such a mutation at commit."""
+    from types import SimpleNamespace
+
+    from usmd_rdsh.cli.bridge import _check_vlan_vips
+    from usmd_rdsh.node.ncp.codec import MutationProperties
+
+    entries = {"b": SimpleNamespace(record=SimpleNamespace(address="172.20.58.110"))}
+    node = SimpleNamespace(settings=SimpleNamespace(address="172.20.62.115"),
+                           tables=SimpleNamespace(nodes=SimpleNamespace(entries=entries)))
+
+    def mutation(management: str) -> MutationProperties:
+        text = PG_FILE + f"management: {management}\n".encode("utf-8")
+        return MutationProperties("pgcluster", 0, 0, 1, 3, text)
+
+    with pytest.raises(ValueError, match=r"VLAN 30 covers the node address\(es\) "
+                                         r"172.20.58.110, 172.20.62.115"):
+        _check_vlan_vips(node, mutation("{vip: 172.20.63.242/20, port: 5432, vlan: 30}"))
+    # Its own network in the VLAN, or the physical interface: accepted.
+    _check_vlan_vips(node, mutation("{vip: 10.99.0.40/24, port: 5432, vlan: 30}"))
+    _check_vlan_vips(node, mutation("{vip: 172.20.63.242/20, port: 5432, vlan: 0}"))

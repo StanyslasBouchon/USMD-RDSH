@@ -76,7 +76,8 @@ Le reste du fichier (séquences `build`, `check_health`, `probe`, `peers_changed
 Règles vérifiées au commit :
 - `management` exige `expose` ;
 - la VIP de gestion doit différer de toute autre VIP ;
-- `allow` est une liste de préfixes IPv4 ; vide, toute source passe.
+- `allow` est une liste de préfixes IPv4 ; vide, toute source passe ;
+- une VIP dans un VLAN a son propre réseau : son préfixe ne contient l'adresse d'aucun nœud. Sinon, le porteur enverrait le réseau des nœuds dans le VLAN et se couperait des autres.
 
 ### `pg.env`
 

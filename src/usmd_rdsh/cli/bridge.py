@@ -271,6 +271,7 @@ class AuthorityBridge:
             # catalogue change cannot move a dependency to another area [ARCH 8.4].
             _check_mutation(mutation, catalogue)
             if _changed(node.signed.mutations.get(mutation.name), mutation):
+                _check_vlan_vips(node, mutation)
                 mutation.version = version
                 out_mut.append(mutation.sign(key))
         if out_usc or out_usd or out_mut:
@@ -413,6 +414,28 @@ def _check_management(node, usd: UsdProperties) -> None:
             if _in(item.address, net):
                 raise ValueError(f"the {item.scope.upper()} management address {item.address} "
                                  f"is in service area '{area.name}' ({net}) [ARCH 11.2]")
+
+
+def _check_vlan_vips(node, mutation: MutationProperties) -> None:
+    """A balance or management VIP in a VLAN has its own network: its prefix
+    contains no node's address. Otherwise the holder routes that network to the
+    VLAN and loses the other nodes (seen on VM: a replica, cut off, promoted
+    itself)."""
+    addresses = {node.settings.address} if node.settings.address else set()
+    addresses |= {e.record.address for e in node.tables.nodes.entries.values()
+                  if e.record.address}
+    for spec in parse_service_file(mutation.service_file):
+        for kind, vip in (("balance", spec.balance), ("management", spec.management)):
+            if vip is None or not vip.vlan:
+                continue
+            net = ipaddress.IPv4Network(vip.vip, strict=False)
+            inside = sorted(a for a in addresses if _in(a, net))
+            if inside:
+                raise ValueError(
+                    f"service '{spec.name}': the {kind} VIP {vip.vip} in VLAN {vip.vlan} "
+                    f"covers the node address(es) {', '.join(inside)}; a VIP in a VLAN needs "
+                    "a network of its own, or the holder would route the nodes' network to "
+                    "the VLAN (vlan: 0 puts it on the physical interface)")
 
 
 def _in(address: str, net: ipaddress.IPv4Network) -> bool:
