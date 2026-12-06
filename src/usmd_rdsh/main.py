@@ -141,6 +141,15 @@ async def _main(args: argparse.Namespace) -> int:
     return status
 
 
+def console_line(line: str) -> None:
+    """Print one log line and flush it at once.
+
+    Under systemd stdout is a pipe to journald, hence block-buffered: without
+    the flush, ``journalctl -u usmd -f`` stays empty until the service stops.
+    """
+    print(line, flush=True)
+
+
 def main(argv: list[str] | None = None) -> None:
     """Start the node."""
     args = _arguments(argv)
@@ -166,7 +175,7 @@ def main(argv: list[str] | None = None) -> None:
         if type(handler) is logging.StreamHandler:  # pylint: disable=unidiomatic-typecheck
             root.removeHandler(handler)
     RUNTIME.logbuffer.attach()
-    RUNTIME.logbuffer.set_console(print)
+    RUNTIME.logbuffer.set_console(console_line)
 
     dev = args.dev
     if dev is not None and not os.getenv(STATE_ENV_VAR):

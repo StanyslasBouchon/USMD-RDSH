@@ -489,3 +489,24 @@ def test_usc_label_and_generated_identifier(factory, tmp_path):
     _run(factory, "config usc", "set label dho-prod", "end")
     assert authority.signed.usc.uscn == usc.uscn and authority.signed.usc.label == "dho-prod"
     assert "dho-prod (" + usc.uscn + ")" in _run(factory, "show node")
+
+
+def test_console_line_flushes_each_line(monkeypatch):
+    """Under systemd stdout is a pipe: each log line is flushed to reach journald live."""
+    from usmd_rdsh import main  # pylint: disable=import-outside-toplevel
+
+    class Stream:  # pylint: disable=missing-class-docstring
+        def __init__(self):
+            self.events: list[str] = []
+
+        def write(self, text):  # pylint: disable=missing-function-docstring
+            self.events.append("write:" + text)
+
+        def flush(self):  # pylint: disable=missing-function-docstring
+            self.events.append("flush")
+
+    stream = Stream()
+    monkeypatch.setattr("sys.stdout", stream)
+    main.console_line("%MANAGEMENT-5-HELD: test")
+    assert stream.events[-1] == "flush"
+    assert "write:%MANAGEMENT-5-HELD: test" in stream.events

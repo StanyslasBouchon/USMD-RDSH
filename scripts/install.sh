@@ -376,6 +376,8 @@ User=${SERVICE_USER}
 Group=${SERVICE_USER}
 WorkingDirectory=${DATA_DIR}
 Environment=HOME=${DATA_DIR}
+# stdout is a pipe to journald: unbuffered, every line reaches the journal live.
+Environment=PYTHONUNBUFFERED=1
 
 # No terminal: the console is 'usmd', through /run/usmd/usmd.sock.
 ExecStart=${VENV_DIR}/bin/python -m usmd_rdsh --config ${CONFIG_FILE} --no-console
