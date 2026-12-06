@@ -257,10 +257,15 @@ kbd { display: inline-flex; align-items: center; height: 20px; padding: 0 6px; b
 /* ---- Ephemeral mutations ---------------------------------------------- */
 .eph-grid { grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); align-items: start; }
 .stack-sm { display: grid; gap: 10px; }
-.eph-text { width: 100%; height: min(58vh, 560px); min-height: 260px; resize: vertical; padding: 12px 14px; border-radius: 10px;
-  border: 1px solid var(--term-line); background: var(--term-bg); color: var(--term-text); font: 13px/1.55 var(--mono);
-  tab-size: 2; white-space: pre; }
-.eph-text.signed { white-space: pre-wrap; word-break: break-all; }
+.eph-editor { position: relative; border-radius: 10px; background: var(--term-bg); }
+.eph-text, .eph-hl { margin: 0; padding: 12px 14px; border: 1px solid var(--term-line); border-radius: 10px;
+  font: 13px/1.55 var(--mono); tab-size: 2; white-space: pre; letter-spacing: normal; }
+.eph-text { position: relative; z-index: 1; display: block; width: 100%; height: min(58vh, 560px); min-height: 260px;
+  resize: vertical; background: transparent; color: transparent; caret-color: var(--term-text); }
+.eph-text::selection { background: color-mix(in srgb, var(--accent) 35%, transparent); color: transparent; }
+.eph-hl { position: absolute; inset: 0; overflow: hidden; color: var(--term-text); pointer-events: none;
+  border-color: transparent; }
+.eph-text.signed, .eph-hl.signed { white-space: pre-wrap; word-break: break-all; }
 .eph-text:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 20%, transparent); }
 .eph-files { display: flex; gap: 8px; align-items: flex-start; }
 .eph-files .chips { flex: 1; cursor: default; background: transparent; }
@@ -889,7 +894,8 @@ body.readonly .write-only { display: none !important; }
               <button class="btn sm" id="eph-template" type="button">Modèle</button>
               <button class="btn sm" id="eph-open" type="button">Ouvrir un fichier…</button></div>
             <div class="card-body stack-sm">
-              <textarea class="eph-text" id="eph-text" spellcheck="false" autocomplete="off" aria-label="Travail"></textarea>
+              <div class="eph-editor"><pre class="eph-hl" id="eph-hl" aria-hidden="true"></pre>
+                <textarea class="eph-text" id="eph-text" spellcheck="false" autocomplete="off" aria-label="Travail"></textarea></div>
               <div class="eph-files"><div class="chips disabled" id="eph-files"></div>
                 <button class="btn sm" id="eph-attach" type="button">Joindre des fichiers…</button></div>
             </div>
@@ -1042,6 +1048,7 @@ body.readonly .write-only { display: none !important; }
 </svg>
 
 <script src="/static/capture.js"></script>
+<script src="/static/ephemeral.js"></script>
 <script>
 "use strict";
 const REFRESH = {{REFRESH}} * 1000;
@@ -2987,6 +2994,5 @@ fetch("/web/login").then(r => r.json()).then(d => {
 }).catch(() => {});
 if (token) start(); else { $("login").classList.remove("hidden"); setLoginMode("token"); }
 </script>
-<script src="/static/ephemeral.js"></script>
 </body>
 </html>
