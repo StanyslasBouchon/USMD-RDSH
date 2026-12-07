@@ -253,9 +253,12 @@ success "Directories created."
 # ${VENV_DIR} is a link to a virtualenv built beside it (venv-<date>): the new
 # one is built while the node and 'usmd' keep using the current one, then the
 # link is swapped in one rename. A failed build leaves the installed node as it
-# was. A fresh virtualenv each time follows the Python chosen above.
-VENV_BUILD="${INSTALL_DIR}/venv-$(date +%Y%m%d%H%M%S)"
-rm -rf "${VENV_BUILD}"
+# was. A fresh virtualenv each time follows the Python chosen above. The
+# previous virtualenv is kept until the next install: a 'usmd' started just
+# before the swap goes on loading its modules from it (the command resolves
+# the link once, at launch).
+VENV_BUILD="$(mktemp -d "${INSTALL_DIR}/venv-$(date +%Y%m%d%H%M%S)-XXXX")"
+chmod 755 "${VENV_BUILD}"
 info "Creating virtualenv in '${VENV_BUILD}'..."
 "$PYTHON" -m venv "${VENV_BUILD}" \
     || { rm -rf "${VENV_BUILD}"; die "venv creation failed (Debian/Ubuntu: apt install python3-venv)."; }
@@ -274,6 +277,8 @@ if systemctl is-active --quiet usmd.service; then
 fi
 
 info "Switching '${VENV_DIR}' to '${VENV_BUILD}'..."
+PREVIOUS_VENV=""
+[[ -L "${VENV_DIR}" ]] && PREVIOUS_VENV="$(readlink -f "${VENV_DIR}")"
 ln -sfn "$(basename "${VENV_BUILD}")" "${VENV_DIR}.link"
 if [[ -d "${VENV_DIR}" && ! -L "${VENV_DIR}" ]]; then
     # First install with a link: the virtualenv was a plain directory.
@@ -282,7 +287,8 @@ fi
 mv -T "${VENV_DIR}.link" "${VENV_DIR}"
 rm -rf "${VENV_DIR}.old"
 for previous in "${INSTALL_DIR}"/venv-*; do
-    [[ "${previous}" == "${VENV_BUILD}" ]] || rm -rf "${previous}"
+    [[ "${previous}" == "${VENV_BUILD}" || "${previous}" == "${PREVIOUS_VENV}" ]] \
+        || rm -rf "${previous}"
 done
 
 chown -R root:root "${INSTALL_DIR}"
@@ -493,7 +499,9 @@ cat > "${COMMAND_FILE}" <<EOF
 #   usmd                     interactive console (Tab, '?', 'exit')
 #   usmd -c "show node"      one line, then exit (repeatable; -y answers yes)
 # Root and the members of the '${SERVICE_USER}' group may use it.
-USMD_ATTACH_ONLY=1 exec ${VENV_DIR}/bin/python -m usmd_rdsh "\$@"
+# ${VENV_DIR} is resolved once, here: a reinstall swapping it while this
+# command starts does not mix two versions of the code.
+USMD_ATTACH_ONLY=1 exec "\$(readlink -f ${VENV_DIR})/bin/python" -m usmd_rdsh "\$@"
 EOF
 chmod 755 "${COMMAND_FILE}"
 
