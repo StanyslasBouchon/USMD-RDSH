@@ -104,13 +104,18 @@ class NcpHandlers:  # pylint: disable=too-many-public-methods
             entry = self.tables.nodes.get(key)
             if entry is not None and entry.record.address == ip:
                 self._learn_entry(entry.token, entry.record)  # TTL expired, table knows it
-            else:
+            elif entry is not None and self.heard_at(key, ip) is not None:
+                self.renew_nit(key, ip, heard=self.heard_at(key, ip))  # a new address
+            if not nit.knows(key):
                 return _error(ErrorCode.UNKNOWN_KEY)
         if not nit.accepts(key, ip):
             entry = self.tables.nodes.get(key)
+            heard = self.heard_at(key, ip)
             if entry is not None and entry.record.address == ip:
                 nit.associate(key, entry.record.node_id, ip, entry.record.x25519)
-            else:
+            elif heard is not None:
+                self.renew_nit(key, ip, heard=heard)  # its address changed: see renew_nit
+            if not nit.accepts(key, ip):
                 # Authenticated, not a replay (the transport's cache): exclude [7.6].
                 self.tables.exclusions.exclude(key, State.EXCLUDED_NIT_ASSOCIATION)
                 self.event(f"Excluded {key.hex()[:12]}: (address, key) not in the NIT")

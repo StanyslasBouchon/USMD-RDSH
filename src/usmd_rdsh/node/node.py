@@ -602,14 +602,33 @@ class Node(NcpHandlers):  # pylint: disable=too-many-instance-attributes,too-man
         if not self.tables.exclusions.is_excluded(token.node_key):
             self.tables.nal.grant(token.node_key, token.roles)
 
-    def renew_nit(self, key: bytes, address: str) -> None:
-        """A valid HIA or authenticated message renews the (key, address) TTL."""
+    def renew_nit(self, key: bytes, address: str, *, heard: Neighbor | None = None) -> None:
+        """A valid HIA or authenticated message renews the (key, address) TTL.
+
+        A node of the table heard (*heard*: its valid HIA, signed, fresh and not
+        replayed) at an address its record does not carry is associated with it
+        too: its address changed (a new DHCP lease, say), and the record that
+        says so can only come over NCP, which needs that very association. The
+        HIA proves the key is held at that address; the node table, that the key
+        belongs to the USD; NCP still authenticates every message."""
         entry = self.tables.nodes.get(key)
         known = self.tables.nit.entries.get(key)
         if known is not None and address in known.addresses:
             self.tables.nit.associate(key, known.node_id, address, known.x25519)
         elif entry is not None and entry.record.address == address:
             self.tables.nit.associate(key, entry.record.node_id, address, entry.record.x25519)
+        elif heard is not None and entry is not None and key != self.key                 and heard.x25519 == entry.record.x25519                 and not self.tables.exclusions.is_excluded(key):
+            self.tables.nit.associate(key, entry.record.node_id, address, entry.record.x25519)
+            self.tables.nal.grant(key, entry.token.roles)
+            self.event(f"{entry.record.node_id} heard at {address}, not at "
+                       f"{entry.record.address} as its record says: associated", logging.WARNING)
+
+    def heard_at(self, key: bytes, address: str) -> Neighbor | None:
+        """The live NNDP neighbour (*key*, *address*), if a valid HIA came from it."""
+        if self.nndp is None:
+            return None
+        neighbor = self.nndp.neighbors.get((key, address))
+        return neighbor if neighbor is not None and not neighbor.inactive else None
 
     # ------------------------------------------------------------------
     # NNDP hooks
@@ -623,7 +642,7 @@ class Node(NcpHandlers):  # pylint: disable=too-many-instance-attributes,too-man
             del self.observed[neighbor.public_key]
             self.event(f"{neighbor.node_id} is back (HIA)")
             self._soon(self.measure_distances())  # [ARCH 7.6]
-        self.renew_nit(neighbor.public_key, neighbor.address)
+        self.renew_nit(neighbor.public_key, neighbor.address, heard=neighbor)
         if is_new_key and self.tables.nit.knows(neighbor.public_key) is False:
             self.event(f"Discovered {neighbor.node_id} at {neighbor.address}", logging.DEBUG)
 
